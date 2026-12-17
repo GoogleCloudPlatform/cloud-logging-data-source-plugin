@@ -1,4 +1,13 @@
 # Changelog
+## 1.9.1 (2026-12-17)
+* **Security:**
+  * Restrict datasource `tokenUri` and `universeDomain` endpoints to `https://oauth2.googleapis.com/token` and `googleapis.com` by default, and pin `token_uri` when building service account credentials, preventing users with datasource write access from redirecting authentication requests or credentials to untrusted hosts.
+  * Support custom universe domains (e.g. sovereign cloud environments) exclusively via the server-side `GOOGLE_CLOUD_UNIVERSE_DOMAIN` environment variable rather than arbitrary `jsonData` values.
+* **Dependencies:**
+  * Update frontend transitive dev dependencies (`cross-spawn` to `7.1.2`, `websocket-driver` to `0.8.3`, `ws` to `8.23.3`) to resolve `osv-scanner` critical/high advisories flagged by Grafana plugin validation.
+* **Upgrade Notes:**
+  * **Custom Universe Domain:** Deployments using a non-default `universeDomain` (such as `s3nsapis.fr`) must now set `GOOGLE_CLOUD_UNIVERSE_DOMAIN=<domain>` on the Grafana server process (and add `forward_host_env_vars = googlecloud-logging-datasource` under `[plugins]` in `grafana.ini` on Grafana 12.4+). Datasource `jsonData.universeDomain` values that do not match the server-configured domain are rejected.
+
 ## 1.9.0 (2026-11-23)
 * **Features:**
   * Add Private Data Source Connect (PDC) / Secure SOCKS Proxy support for routing Cloud Logging gRPC and OAuth2/impersonation requests through Grafana's Secure SOCKS Proxy (#93, #247).
