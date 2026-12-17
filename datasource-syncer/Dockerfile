@@ -13,7 +13,7 @@
 # limitations under the License.
 
 # Stage 1: Build the application
-FROM golang:1.26.3-alpine AS buildbase
+FROM golang:1.27.5-alpine AS buildbase
 
 WORKDIR /app
 
