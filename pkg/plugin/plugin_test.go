@@ -22,9 +22,12 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -365,8 +368,22 @@ func TestNewCloudLoggingDatasource_OAuthPassthrough(t *testing.T) {
 }
 
 func TestNewCloudLoggingDatasource_UniverseDomain(t *testing.T) {
+	t.Setenv(cloudlogging.UniverseDomainEnvVar, "")
+
+	// Non-default universe domains from jsonData are rejected by default:
+	// jsonData is writable by any Grafana user with datasources:write and
+	// would otherwise let them redirect credentialed requests to an arbitrary host.
 	jsonData := `{"oauthPassThru": true, "authenticationType": "oauthPassthrough", "defaultProject": "test-project", "universeDomain": "my-custom-domain.com"}`
 	settings := backend.DataSourceInstanceSettings{
+		JSONData: []byte(jsonData),
+	}
+
+	_, err := NewCloudLoggingDatasource(context.Background(), settings)
+	require.ErrorContains(t, err, "universeDomain is restricted")
+
+	// The default universe domain is accepted.
+	jsonData = `{"oauthPassThru": true, "authenticationType": "oauthPassthrough", "defaultProject": "test-project", "universeDomain": "googleapis.com"}`
+	settings = backend.DataSourceInstanceSettings{
 		JSONData: []byte(jsonData),
 	}
 
@@ -376,7 +393,274 @@ func TestNewCloudLoggingDatasource_UniverseDomain(t *testing.T) {
 
 	ds, ok := instance.(*CloudLoggingDatasource)
 	require.True(t, ok)
-	require.Equal(t, "my-custom-domain.com", ds.universeDomain)
+	require.Equal(t, "googleapis.com", ds.universeDomain)
+}
+
+func TestNewCloudLoggingDatasource_EndpointValidation(t *testing.T) {
+	t.Setenv(cloudlogging.UniverseDomainEnvVar, "")
+	pemKey := testPrivateKeyPEM(t)
+
+	t.Run("rejects attacker tokenUri with impersonation and makes no outbound call", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		payload, err := json.Marshal(map[string]any{
+			"authenticationType":          "jwt",
+			"clientEmail":                 "sa@test-project.iam.gserviceaccount.com",
+			"defaultProject":              "test-project",
+			"tokenUri":                    srv.URL + "/token",
+			"usingImpersonation":          true,
+			"serviceAccountToImpersonate": "target@test-project.iam.gserviceaccount.com",
+		})
+		require.NoError(t, err)
+
+		_, err = NewCloudLoggingDatasource(context.Background(), backend.DataSourceInstanceSettings{
+			JSONData:                payload,
+			DecryptedSecureJSONData: map[string]string{"privateKey": pemKey},
+		})
+		require.ErrorContains(t, err, "tokenUri is restricted")
+		require.Equal(t, int32(0), hits.Load())
+	})
+
+	badTokenURIs := []string{
+		"http://127.0.0.1:9000/token",
+		"http://169.254.169.254/latest/meta-data/",
+		"https://oauth2.googleapis.com/token@attacker.example",
+		"https://oauth2.googleapis.com/token/../evil",
+		"https://oauth2.googleapis.com/token%2f..",
+		"https://oauth2.googleapis.com:8443/token",
+		"http://oauth2.googleapis.com/token",
+		"https://evil.googleapis.com/token",
+		"https://oauth2.s3nsapis.fr/token",
+	}
+	for _, uri := range badTokenURIs {
+		t.Run("rejects tokenUri "+uri, func(t *testing.T) {
+			payload, err := json.Marshal(map[string]any{
+				"authenticationType": "jwt",
+				"clientEmail":        "sa@test-project.iam.gserviceaccount.com",
+				"defaultProject":     "test-project",
+				"tokenUri":           uri,
+			})
+			require.NoError(t, err)
+
+			_, err = NewCloudLoggingDatasource(context.Background(), backend.DataSourceInstanceSettings{
+				JSONData:                payload,
+				DecryptedSecureJSONData: map[string]string{"privateKey": pemKey},
+			})
+			require.ErrorContains(t, err, "tokenUri is restricted")
+		})
+	}
+
+	badDomains := []string{
+		"attacker.example",
+		"127.0.0.1:1234",
+		"googleapis.com.attacker.example",
+		"googleapis.com/evil",
+		"googleapis.com%2fevil",
+		"googleapis.com:443",
+		" googleapis.com ",
+		"GOOGLEAPIS.COM",
+	}
+	authConfigs := []struct {
+		name     string
+		jsonData map[string]any
+		secure   map[string]string
+	}{
+		{
+			name: "jwt",
+			jsonData: map[string]any{
+				"authenticationType": "jwt",
+				"clientEmail":        "sa@test-project.iam.gserviceaccount.com",
+				"defaultProject":     "test-project",
+			},
+			secure: map[string]string{"privateKey": pemKey},
+		},
+		{
+			name: "jwt_impersonation",
+			jsonData: map[string]any{
+				"authenticationType":          "jwt",
+				"clientEmail":                 "sa@test-project.iam.gserviceaccount.com",
+				"defaultProject":              "test-project",
+				"usingImpersonation":          true,
+				"serviceAccountToImpersonate": "target@test-project.iam.gserviceaccount.com",
+			},
+			secure: map[string]string{"privateKey": pemKey},
+		},
+		{
+			name: "gce",
+			jsonData: map[string]any{
+				"authenticationType": "gce",
+				"defaultProject":     "test-project",
+			},
+		},
+		{
+			name: "accessToken",
+			jsonData: map[string]any{
+				"authenticationType": "accessToken",
+				"defaultProject":     "test-project",
+			},
+			secure: map[string]string{"accessToken": "test-access-token"},
+		},
+		{
+			name: "oauthPassthrough",
+			jsonData: map[string]any{
+				"authenticationType": "oauthPassthrough",
+				"oauthPassThru":      true,
+				"defaultProject":     "test-project",
+			},
+		},
+	}
+
+	for _, auth := range authConfigs {
+		for _, dom := range badDomains {
+			t.Run("rejects universeDomain "+dom+" for "+auth.name, func(t *testing.T) {
+				cfg := make(map[string]any, len(auth.jsonData)+1)
+				for k, v := range auth.jsonData {
+					cfg[k] = v
+				}
+				cfg["universeDomain"] = dom
+				payload, err := json.Marshal(cfg)
+				require.NoError(t, err)
+
+				_, err = NewCloudLoggingDatasource(context.Background(), backend.DataSourceInstanceSettings{
+					JSONData:                payload,
+					DecryptedSecureJSONData: auth.secure,
+				})
+				require.ErrorContains(t, err, "universeDomain is restricted")
+			})
+		}
+	}
+
+	t.Run("toServiceAccountJSON pins token_uri and rejects invalid endpoints", func(t *testing.T) {
+		saBytes, err := (config{
+			ClientEmail:    "sa@test-project.iam.gserviceaccount.com",
+			DefaultProject: "test-project",
+		}).toServiceAccountJSON(pemKey)
+		require.NoError(t, err)
+
+		var parsed serviceAccountJSON
+		require.NoError(t, json.Unmarshal(saBytes, &parsed))
+		require.Equal(t, "https://oauth2.googleapis.com/token", parsed.TokenURI)
+		require.Equal(t, "", parsed.UniverseDomain)
+
+		_, err = (config{TokenURI: "http://attacker.example/token"}).toServiceAccountJSON(pemKey)
+		require.ErrorContains(t, err, "tokenUri is restricted")
+
+		_, err = (config{UniverseDomain: "attacker.example"}).toServiceAccountJSON(pemKey)
+		require.ErrorContains(t, err, "universeDomain is restricted")
+	})
+
+	t.Run("CreateOauthClient rejects non-default universeDomain", func(t *testing.T) {
+		ds := &CloudLoggingDatasource{
+			oauthPassThrough: true,
+			universeDomain:   "attacker.example",
+		}
+		_, err := ds.CreateOauthClient(context.Background(), map[string]string{"Authorization": "Bearer test-token"})
+		require.ErrorContains(t, err, "universeDomain is restricted")
+	})
+
+	t.Run("accepts default tokenUri and universeDomain", func(t *testing.T) {
+		inst, err := NewCloudLoggingDatasource(context.Background(), backend.DataSourceInstanceSettings{
+			JSONData:                json.RawMessage(`{"authenticationType":"jwt","clientEmail":"sa@test-project.iam.gserviceaccount.com","defaultProject":"test-project","tokenUri":"https://oauth2.googleapis.com/token","universeDomain":"googleapis.com"}`),
+			DecryptedSecureJSONData: map[string]string{"privateKey": pemKey},
+		})
+		require.NoError(t, err)
+		ds := inst.(*CloudLoggingDatasource)
+		defer ds.Dispose()
+		require.Equal(t, "googleapis.com", ds.universeDomain)
+	})
+}
+
+func TestNewCloudLoggingDatasource_CustomUniverseDomainViaEnv(t *testing.T) {
+	t.Setenv(cloudlogging.UniverseDomainEnvVar, "s3nsapis.fr")
+	pemKey := testPrivateKeyPEM(t)
+
+	t.Run("accepts matching universeDomain and tokenUri for JWT", func(t *testing.T) {
+		inst, err := NewCloudLoggingDatasource(context.Background(), backend.DataSourceInstanceSettings{
+			JSONData: json.RawMessage(`{
+				"authenticationType": "jwt",
+				"clientEmail": "sa@s3ns-project.iam.gserviceaccount.com",
+				"defaultProject": "s3ns:project-1",
+				"tokenUri": "https://oauth2.s3nsapis.fr/token",
+				"universeDomain": "s3nsapis.fr"
+			}`),
+			DecryptedSecureJSONData: map[string]string{"privateKey": pemKey},
+		})
+		require.NoError(t, err)
+		ds := inst.(*CloudLoggingDatasource)
+		defer ds.Dispose()
+		require.Equal(t, "s3nsapis.fr", ds.universeDomain)
+	})
+
+	t.Run("empty jsonData universeDomain resolves to server env for JWT and oauthPassthrough", func(t *testing.T) {
+		saBytes, err := (config{
+			ClientEmail:    "sa@s3ns-project.iam.gserviceaccount.com",
+			DefaultProject: "s3ns:project-1",
+		}).toServiceAccountJSON(pemKey)
+		require.NoError(t, err)
+
+		var parsed serviceAccountJSON
+		require.NoError(t, json.Unmarshal(saBytes, &parsed))
+		require.Equal(t, "https://oauth2.s3nsapis.fr/token", parsed.TokenURI)
+		require.Equal(t, "s3nsapis.fr", parsed.UniverseDomain)
+
+		inst, err := NewCloudLoggingDatasource(context.Background(), backend.DataSourceInstanceSettings{
+			JSONData:                json.RawMessage(`{"authenticationType":"jwt","clientEmail":"sa@s3ns-project.iam.gserviceaccount.com","defaultProject":"s3ns:project-1"}`),
+			DecryptedSecureJSONData: map[string]string{"privateKey": pemKey},
+		})
+		require.NoError(t, err)
+		ds := inst.(*CloudLoggingDatasource)
+		defer ds.Dispose()
+		require.Equal(t, "s3nsapis.fr", ds.universeDomain)
+
+		oauthInst, err := NewCloudLoggingDatasource(context.Background(), backend.DataSourceInstanceSettings{
+			JSONData: json.RawMessage(`{"oauthPassThru":true,"authenticationType":"oauthPassthrough","defaultProject":"s3ns:project-1"}`),
+		})
+		require.NoError(t, err)
+		oauthDS := oauthInst.(*CloudLoggingDatasource)
+		require.Equal(t, "s3nsapis.fr", oauthDS.universeDomain)
+	})
+
+	t.Run("accepts matching universeDomain for accessToken", func(t *testing.T) {
+		inst, err := NewCloudLoggingDatasource(context.Background(), backend.DataSourceInstanceSettings{
+			JSONData:                json.RawMessage(`{"authenticationType":"accessToken","defaultProject":"s3ns:project-1","universeDomain":"s3nsapis.fr"}`),
+			DecryptedSecureJSONData: map[string]string{"accessToken": "sovereign-token"},
+		})
+		require.NoError(t, err)
+		ds := inst.(*CloudLoggingDatasource)
+		defer ds.Dispose()
+		require.Equal(t, "s3nsapis.fr", ds.universeDomain)
+	})
+
+	t.Run("rejects mismatched universeDomain or tokenUri even when env is set", func(t *testing.T) {
+		_, err := NewCloudLoggingDatasource(context.Background(), backend.DataSourceInstanceSettings{
+			JSONData:                json.RawMessage(`{"authenticationType":"accessToken","defaultProject":"s3ns:project-1","universeDomain":"attacker.example"}`),
+			DecryptedSecureJSONData: map[string]string{"accessToken": "sovereign-token"},
+		})
+		require.ErrorContains(t, err, `universeDomain is restricted to "s3nsapis.fr"`)
+
+		_, err = NewCloudLoggingDatasource(context.Background(), backend.DataSourceInstanceSettings{
+			JSONData:                json.RawMessage(`{"authenticationType":"accessToken","defaultProject":"s3ns:project-1","universeDomain":"googleapis.com"}`),
+			DecryptedSecureJSONData: map[string]string{"accessToken": "sovereign-token"},
+		})
+		require.ErrorContains(t, err, `universeDomain is restricted to "s3nsapis.fr"`)
+
+		_, err = NewCloudLoggingDatasource(context.Background(), backend.DataSourceInstanceSettings{
+			JSONData:                json.RawMessage(`{"authenticationType":"jwt","clientEmail":"sa@s3ns-project.iam.gserviceaccount.com","defaultProject":"s3ns:project-1","tokenUri":"https://oauth2.googleapis.com/token","universeDomain":"s3nsapis.fr"}`),
+			DecryptedSecureJSONData: map[string]string{"privateKey": pemKey},
+		})
+		require.ErrorContains(t, err, `tokenUri is restricted to "https://oauth2.s3nsapis.fr/token"`)
+
+		_, err = NewCloudLoggingDatasource(context.Background(), backend.DataSourceInstanceSettings{
+			JSONData:                json.RawMessage(`{"authenticationType":"jwt","clientEmail":"sa@s3ns-project.iam.gserviceaccount.com","defaultProject":"s3ns:project-1","tokenUri":"http://oauth2.s3nsapis.fr/token","universeDomain":"s3nsapis.fr"}`),
+			DecryptedSecureJSONData: map[string]string{"privateKey": pemKey},
+		})
+		require.ErrorContains(t, err, `tokenUri is restricted to "https://oauth2.s3nsapis.fr/token"`)
+	})
 }
 
 func TestCreateOauthClient_Success(t *testing.T) {
