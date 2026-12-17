@@ -245,8 +245,13 @@ const defaultProject = (props: Props) => {
           onPointerLeaveCapture={undefined}
         />
       </Field>
-      <Field label="Universe Domain" description="Optional">
+      <Field
+        label="Universe Domain"
+        description="Optional. Defaults to googleapis.com. Custom domains require setting GOOGLE_CLOUD_UNIVERSE_DOMAIN on the Grafana server (and forwarding host env vars on Grafana 12.4+)."
+        htmlFor="universe-domain"
+      >
         <Input
+          id="universe-domain"
           autoComplete="off"
           placeholder="googleapis.com (default)"
           value={options.jsonData.universeDomain || ''}

@@ -68,16 +68,43 @@ type config struct {
 	UniverseDomain              string `json:"universeDomain"`
 }
 
-// toServiceAccountJSON creates the serviceAccountJSON bytes from the config fields
+// toServiceAccountJSON creates the serviceAccountJSON bytes from the config
+// fields. token_uri is pinned to the server-trusted OAuth2 endpoint so a user
+// with datasources:write cannot redirect SA-signed JWT assertions to an
+// arbitrary host.
 func (c config) toServiceAccountJSON(privateKey string) ([]byte, error) {
+	resolvedUD, tokenURI, err := c.validateEndpoints()
+	if err != nil {
+		return nil, err
+	}
 	return json.Marshal(serviceAccountJSON{
 		Type:           "service_account",
 		ProjectID:      c.DefaultProject,
 		PrivateKey:     privateKey,
 		ClientEmail:    c.ClientEmail,
-		TokenURI:       c.TokenURI,
-		UniverseDomain: c.UniverseDomain,
+		TokenURI:       tokenURI,
+		UniverseDomain: resolvedUD,
 	})
+}
+
+// validateEndpoints rejects jsonData endpoint values that could cause Google
+// client libraries to send credentials to an untrusted host. jsonData is
+// writable by any Grafana user with datasources:write, so tokenUri and
+// universeDomain must match the server-trusted universe domain (googleapis.com
+// by default, or GOOGLE_CLOUD_UNIVERSE_DOMAIN when set on the Grafana server).
+func (c config) validateEndpoints() (resolvedUD string, tokenURI string, err error) {
+	resolvedUD, err = cloudlogging.ResolveUniverseDomain(c.UniverseDomain)
+	if err != nil {
+		return "", "", err
+	}
+	tokenURI, err = cloudlogging.AllowedTokenURI()
+	if err != nil {
+		return "", "", err
+	}
+	if c.TokenURI != "" && c.TokenURI != tokenURI {
+		return "", "", fmt.Errorf("tokenUri is restricted to %q", tokenURI)
+	}
+	return resolvedUD, tokenURI, nil
 }
 
 // serviceAccountJSON is the expected structure of a GCP Service Account credentials file
@@ -101,6 +128,12 @@ func NewCloudLoggingDatasource(ctx context.Context, settings backend.DataSourceI
 	if conf.AuthType == "" {
 		conf.AuthType = jwtAuthentication
 	}
+
+	resolvedUD, _, err := conf.validateEndpoints()
+	if err != nil {
+		return nil, err
+	}
+	conf.UniverseDomain = resolvedUD
 
 	// Read the private key the same way the other Google data sources do
 	// (grafana-google-sdk-go): from `privateKeyPath` if set, else from the
@@ -716,7 +749,11 @@ func sanitizeErrorMessage(err error) string {
 }
 
 func (d *CloudLoggingDatasource) CreateOauthClient(ctx context.Context, headers map[string]string) (*cloudlogging.Client, error) {
-	client, err := cloudlogging.NewClientWithPassThrough(ctx, headers, d.universeDomain, d.proxyCfg)
+	resolvedUD, err := cloudlogging.ResolveUniverseDomain(d.universeDomain)
+	if err != nil {
+		return nil, fmt.Errorf("create oauth client: %s", sanitizeErrorMessage(err))
+	}
+	client, err := cloudlogging.NewClientWithPassThrough(ctx, headers, resolvedUD, d.proxyCfg)
 	if err != nil {
 		return nil, fmt.Errorf("create oauth client: %s", sanitizeErrorMessage(err))
 	}
