@@ -4,7 +4,9 @@
   * Restrict datasource `tokenUri` and `universeDomain` endpoints to `https://oauth2.googleapis.com/token` and `googleapis.com` by default, and pin `token_uri` when building service account credentials, preventing users with datasource write access from redirecting authentication requests or credentials to untrusted hosts.
   * Support custom universe domains (e.g. sovereign cloud environments) exclusively via the server-side `GOOGLE_CLOUD_UNIVERSE_DOMAIN` environment variable rather than arbitrary `jsonData` values.
 * **Dependencies:**
+  * Build with Go `1.27.5` and update `golang.org/x/net` to `v0.64.0` (`golang.org/x/crypto` to `v0.60.0`) to pick up standard-library and `x/net` security fixes reported by govulncheck (GO-2026-7037, GO-2026-7038, GO-2026-7039, GO-2026-7049, GO-2026-7051, GO-2026-7052).
   * Update frontend transitive dev dependencies (`cross-spawn` to `7.1.2`, `websocket-driver` to `0.8.3`, `ws` to `8.23.3`) to resolve `osv-scanner` critical/high advisories flagged by Grafana plugin validation.
+  * Update other build, test, and transitive dependencies (`protobufjs` `7.6.6`, `terser` `5.51.4`, `semver` `7.8.6`, `yaml` `1.10.3`, `glob` `14.0.6`, `@swc/core` `1.16.31`, `@grafana/i18n` and `@grafana/schema` `12.4.17`, `@types/node` `24.19.5`, `google.golang.org/genproto/googleapis/api`) and build the `datasource-syncer` container image with Go `1.27.5` (#254, #255, #257, #258, #259, #260, #261, #263, #265, #266).
 * **Upgrade Notes:**
   * **Custom Universe Domain:** Deployments using a non-default `universeDomain` (such as `s3nsapis.fr`) must now set `GOOGLE_CLOUD_UNIVERSE_DOMAIN=<domain>` on the Grafana server process (and add `forward_host_env_vars = googlecloud-logging-datasource` under `[plugins]` in `grafana.ini` on Grafana 12.4+). Datasource `jsonData.universeDomain` values that do not match the server-configured domain are rejected.
 
