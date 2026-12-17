@@ -81,7 +81,10 @@ jobs:
           echo "path=release_notes.md" >> $GITHUB_OUTPUT
 
       - name: Check package version
-        run: if [ "v${{ steps.metadata.outputs.plugin-version }}" != "${{ steps.metadata.outputs.github-tag }}" ]; then printf "\033[0;31mPlugin version doesn't match tag name.\033[0m\n"; echo v${{ steps.metadata.outputs.plugin-version }}  ${{ steps.metadata.outputs.github-tag }}; exit 1; fi
+        env:
+          PLUGIN_VERSION: ${{ steps.metadata.outputs.plugin-version }}
+          RELEASE_TAG: ${{ steps.metadata.outputs.github-tag }}
+        run: if [ "v${PLUGIN_VERSION}" != "${RELEASE_TAG}" ]; then printf "\033[0;31mPlugin version doesn't match tag name.\033[0m\n"; echo "v${PLUGIN_VERSION}" "${RELEASE_TAG}"; exit 1; fi
       
       - name: Sign plugin
         run: npx @grafana/sign-plugin@latest
@@ -90,13 +93,19 @@ jobs:
           
       - name: Package plugin
         id: package-plugin
+        env:
+          PLUGIN_ID: ${{ steps.metadata.outputs.plugin-id }}
+          ARCHIVE: ${{ steps.metadata.outputs.archive }}
+          ARCHIVE_CHECKSUM: ${{ steps.metadata.outputs.archive-checksum }}
         run: |
-          mv dist ${{ steps.metadata.outputs.plugin-id }}
-          zip ${{ steps.metadata.outputs.archive }} ${{ steps.metadata.outputs.plugin-id }} -r
-          md5sum ${{ steps.metadata.outputs.archive }} > ${{ steps.metadata.outputs.archive-checksum }}
-          echo "checksum=$(cat ./${{ steps.metadata.outputs.archive-checksum }} | cut -d' ' -f1)" >> $GITHUB_OUTPUT
+          mv dist "${PLUGIN_ID}"
+          zip "${ARCHIVE}" "${PLUGIN_ID}" -r
+          md5sum "${ARCHIVE}" > "${ARCHIVE_CHECKSUM}"
+          echo "checksum=$(cut -d' ' -f1 "./${ARCHIVE_CHECKSUM}")" >> "$GITHUB_OUTPUT"
 
       - name: Validate plugin
+        env:
+          ARCHIVE: ${{ steps.metadata.outputs.archive }}
         run: |
           git clone https://github.com/grafana/plugin-validator
           pushd ./plugin-validator/pkg/cmd/plugincheck2
@@ -104,7 +113,7 @@ jobs:
           # newer toolchain if its go.mod requires one instead of failing the release.
           GOTOOLCHAIN=auto go install
           popd
-          plugincheck2 -config ./plugin-validator/config/default.yaml ${{ steps.metadata.outputs.archive }}
+          plugincheck2 -config ./plugin-validator/config/default.yaml "${ARCHIVE}"
 
       - name: Create Github release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
