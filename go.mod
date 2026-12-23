@@ -1,6 +1,6 @@
 module github.com/GoogleCloudPlatform/cloud-logging-data-source-plugin
 
-go 1.26.6
+go 1.27.5
 
 require (
 	cloud.google.com/go/auth v0.24.1

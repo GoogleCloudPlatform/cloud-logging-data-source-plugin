@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
@@ -35,8 +36,10 @@ import (
 	"github.com/GoogleCloudPlatform/cloud-logging-data-source-plugin/pkg/plugin/cloudlogging"
 	"github.com/GoogleCloudPlatform/cloud-logging-data-source-plugin/pkg/plugin/mocks"
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
+	"github.com/grafana/grafana-plugin-sdk-go/backend/httpclient"
 	"github.com/grafana/grafana-plugin-sdk-go/backend/proxy"
 	"github.com/grafana/grafana-plugin-sdk-go/data"
+	"github.com/grafana/grafana-plugin-sdk-go/experimental/featuretoggles"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/genproto/googleapis/api/monitoredres"
@@ -368,9 +371,7 @@ func TestNewCloudLoggingDatasource_OAuthPassthrough(t *testing.T) {
 }
 
 func TestNewCloudLoggingDatasource_UniverseDomain(t *testing.T) {
-	t.Setenv(cloudlogging.UniverseDomainEnvVar, "")
-
-	// Non-default universe domains from jsonData are rejected by default:
+	// Non-allowlisted universe domains from jsonData are rejected:
 	// jsonData is writable by any Grafana user with datasources:write and
 	// would otherwise let them redirect credentialed requests to an arbitrary host.
 	jsonData := `{"oauthPassThru": true, "authenticationType": "oauthPassthrough", "defaultProject": "test-project", "universeDomain": "my-custom-domain.com"}`
@@ -397,7 +398,6 @@ func TestNewCloudLoggingDatasource_UniverseDomain(t *testing.T) {
 }
 
 func TestNewCloudLoggingDatasource_EndpointValidation(t *testing.T) {
-	t.Setenv(cloudlogging.UniverseDomainEnvVar, "")
 	pemKey := testPrivateKeyPEM(t)
 
 	t.Run("rejects attacker tokenUri with impersonation and makes no outbound call", func(t *testing.T) {
@@ -575,11 +575,10 @@ func TestNewCloudLoggingDatasource_EndpointValidation(t *testing.T) {
 	})
 }
 
-func TestNewCloudLoggingDatasource_CustomUniverseDomainViaEnv(t *testing.T) {
-	t.Setenv(cloudlogging.UniverseDomainEnvVar, "s3nsapis.fr")
+func TestNewCloudLoggingDatasource_AllowlistedUniverseDomain(t *testing.T) {
 	pemKey := testPrivateKeyPEM(t)
 
-	t.Run("accepts matching universeDomain and tokenUri for JWT", func(t *testing.T) {
+	t.Run("accepts matching s3nsapis.fr universeDomain and tokenUri for JWT", func(t *testing.T) {
 		inst, err := NewCloudLoggingDatasource(context.Background(), backend.DataSourceInstanceSettings{
 			JSONData: json.RawMessage(`{
 				"authenticationType": "jwt",
@@ -596,10 +595,11 @@ func TestNewCloudLoggingDatasource_CustomUniverseDomainViaEnv(t *testing.T) {
 		require.Equal(t, "s3nsapis.fr", ds.universeDomain)
 	})
 
-	t.Run("empty jsonData universeDomain resolves to server env for JWT and oauthPassthrough", func(t *testing.T) {
+	t.Run("pins token_uri to matching allowlisted universeDomain when tokenUri is omitted", func(t *testing.T) {
 		saBytes, err := (config{
 			ClientEmail:    "sa@s3ns-project.iam.gserviceaccount.com",
 			DefaultProject: "s3ns:project-1",
+			UniverseDomain: "s3nsapis.fr",
 		}).toServiceAccountJSON(pemKey)
 		require.NoError(t, err)
 
@@ -607,25 +607,9 @@ func TestNewCloudLoggingDatasource_CustomUniverseDomainViaEnv(t *testing.T) {
 		require.NoError(t, json.Unmarshal(saBytes, &parsed))
 		require.Equal(t, "https://oauth2.s3nsapis.fr/token", parsed.TokenURI)
 		require.Equal(t, "s3nsapis.fr", parsed.UniverseDomain)
-
-		inst, err := NewCloudLoggingDatasource(context.Background(), backend.DataSourceInstanceSettings{
-			JSONData:                json.RawMessage(`{"authenticationType":"jwt","clientEmail":"sa@s3ns-project.iam.gserviceaccount.com","defaultProject":"s3ns:project-1"}`),
-			DecryptedSecureJSONData: map[string]string{"privateKey": pemKey},
-		})
-		require.NoError(t, err)
-		ds := inst.(*CloudLoggingDatasource)
-		defer ds.Dispose()
-		require.Equal(t, "s3nsapis.fr", ds.universeDomain)
-
-		oauthInst, err := NewCloudLoggingDatasource(context.Background(), backend.DataSourceInstanceSettings{
-			JSONData: json.RawMessage(`{"oauthPassThru":true,"authenticationType":"oauthPassthrough","defaultProject":"s3ns:project-1"}`),
-		})
-		require.NoError(t, err)
-		oauthDS := oauthInst.(*CloudLoggingDatasource)
-		require.Equal(t, "s3nsapis.fr", oauthDS.universeDomain)
 	})
 
-	t.Run("accepts matching universeDomain for accessToken", func(t *testing.T) {
+	t.Run("accepts s3nsapis.fr for accessToken and oauthPassthrough", func(t *testing.T) {
 		inst, err := NewCloudLoggingDatasource(context.Background(), backend.DataSourceInstanceSettings{
 			JSONData:                json.RawMessage(`{"authenticationType":"accessToken","defaultProject":"s3ns:project-1","universeDomain":"s3nsapis.fr"}`),
 			DecryptedSecureJSONData: map[string]string{"accessToken": "sovereign-token"},
@@ -634,20 +618,21 @@ func TestNewCloudLoggingDatasource_CustomUniverseDomainViaEnv(t *testing.T) {
 		ds := inst.(*CloudLoggingDatasource)
 		defer ds.Dispose()
 		require.Equal(t, "s3nsapis.fr", ds.universeDomain)
+
+		oauthInst, err := NewCloudLoggingDatasource(context.Background(), backend.DataSourceInstanceSettings{
+			JSONData: json.RawMessage(`{"oauthPassThru":true,"authenticationType":"oauthPassthrough","defaultProject":"s3ns:project-1","universeDomain":"s3nsapis.fr"}`),
+		})
+		require.NoError(t, err)
+		oauthDS := oauthInst.(*CloudLoggingDatasource)
+		require.Equal(t, "s3nsapis.fr", oauthDS.universeDomain)
 	})
 
-	t.Run("rejects mismatched universeDomain or tokenUri even when env is set", func(t *testing.T) {
+	t.Run("rejects mismatched universeDomain/tokenUri pairs and non-allowlisted domains", func(t *testing.T) {
 		_, err := NewCloudLoggingDatasource(context.Background(), backend.DataSourceInstanceSettings{
 			JSONData:                json.RawMessage(`{"authenticationType":"accessToken","defaultProject":"s3ns:project-1","universeDomain":"attacker.example"}`),
 			DecryptedSecureJSONData: map[string]string{"accessToken": "sovereign-token"},
 		})
-		require.ErrorContains(t, err, `universeDomain is restricted to "s3nsapis.fr"`)
-
-		_, err = NewCloudLoggingDatasource(context.Background(), backend.DataSourceInstanceSettings{
-			JSONData:                json.RawMessage(`{"authenticationType":"accessToken","defaultProject":"s3ns:project-1","universeDomain":"googleapis.com"}`),
-			DecryptedSecureJSONData: map[string]string{"accessToken": "sovereign-token"},
-		})
-		require.ErrorContains(t, err, `universeDomain is restricted to "s3nsapis.fr"`)
+		require.ErrorContains(t, err, "universeDomain is restricted")
 
 		_, err = NewCloudLoggingDatasource(context.Background(), backend.DataSourceInstanceSettings{
 			JSONData:                json.RawMessage(`{"authenticationType":"jwt","clientEmail":"sa@s3ns-project.iam.gserviceaccount.com","defaultProject":"s3ns:project-1","tokenUri":"https://oauth2.googleapis.com/token","universeDomain":"s3nsapis.fr"}`),
@@ -660,6 +645,12 @@ func TestNewCloudLoggingDatasource_CustomUniverseDomainViaEnv(t *testing.T) {
 			DecryptedSecureJSONData: map[string]string{"privateKey": pemKey},
 		})
 		require.ErrorContains(t, err, `tokenUri is restricted to "https://oauth2.s3nsapis.fr/token"`)
+
+		_, err = NewCloudLoggingDatasource(context.Background(), backend.DataSourceInstanceSettings{
+			JSONData:                json.RawMessage(`{"authenticationType":"jwt","clientEmail":"sa@test-project.iam.gserviceaccount.com","defaultProject":"test-project","tokenUri":"https://oauth2.s3nsapis.fr/token"}`),
+			DecryptedSecureJSONData: map[string]string{"privateKey": pemKey},
+		})
+		require.ErrorContains(t, err, `tokenUri is restricted to "https://oauth2.googleapis.com/token"`)
 	})
 }
 
@@ -1093,17 +1084,88 @@ func TestCloudLoggingDatasource_Dispose_OAuthPassthrough(t *testing.T) {
 
 func TestBuildProxyConfig_Disabled(t *testing.T) {
 	settings := backend.DataSourceInstanceSettings{
-		JSONData: json.RawMessage(`{"authenticationType":"accessToken"}`),
+		JSONData: json.RawMessage(`{"authenticationType":"accessToken","timeout":12}`),
 	}
 	cfg, err := buildProxyConfig(context.Background(), settings)
 	require.NoError(t, err)
-	require.Nil(t, cfg)
+	require.NotNil(t, cfg)
+	require.Nil(t, cfg.GRPCDialOption)
+	require.NotNil(t, cfg.HTTPClient)
+	require.Equal(t, 12*time.Second, cfg.HTTPClient.Timeout)
+	defer cfg.HTTPClient.CloseIdleConnections()
+}
+
+func assertTLS13OnlyAndVerifiesCert(t *testing.T, client *http.Client) {
+	t.Helper()
+	var offeredVersions []uint16
+	tlsSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	tlsSrv.TLS = &tls.Config{
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			offeredVersions = append([]uint16(nil), hello.SupportedVersions...)
+			return nil, nil
+		},
+	}
+	tlsSrv.StartTLS()
+	defer tlsSrv.Close()
+
+	resp, err := client.Get(tlsSrv.URL)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	require.Error(t, err, "self-signed test cert must be rejected even when tlsSkipVerify is true")
+	var unknownAuth x509.UnknownAuthorityError
+	require.ErrorAs(t, err, &unknownAuth)
+	require.Equal(t, []uint16{tls.VersionTLS13}, offeredVersions)
+}
+
+func TestBuildProxyConfig_DisabledAppliesTLS13AndDefaultTimeoutAndDropsAuthHeaders(t *testing.T) {
+	grafanaCfg := backend.NewGrafanaCfg(map[string]string{
+		featuretoggles.EnabledFeatures: featuretoggles.PluginsForceTLS13,
+	})
+	ctx := backend.WithGrafanaConfig(context.Background(), grafanaCfg)
+
+	var seenAuth, seenCustom string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAuth = r.Header.Get("Authorization")
+		seenCustom = r.Header.Get("X-Custom-Secret")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	settings := backend.DataSourceInstanceSettings{
+		BasicAuthEnabled: true,
+		BasicAuthUser:    "user",
+		JSONData:         json.RawMessage(`{"authenticationType":"accessToken","tlsSkipVerify":true,"httpHeaderName1":"X-Custom-Secret"}`),
+		DecryptedSecureJSONData: map[string]string{
+			"basicAuthPassword": "pw",
+			"httpHeaderValue1":  "secret",
+		},
+	}
+
+	cfg, err := buildProxyConfig(ctx, settings)
+	require.NoError(t, err)
+	require.NotNil(t, cfg)
+	require.Nil(t, cfg.GRPCDialOption)
+	require.NotNil(t, cfg.HTTPClient)
+	defer cfg.HTTPClient.CloseIdleConnections()
+	require.Equal(t, httpclient.DefaultTimeoutOptions.Timeout, cfg.HTTPClient.Timeout)
+
+	assertTLS13OnlyAndVerifiesCert(t, cfg.HTTPClient)
+
+	resp, err := cfg.HTTPClient.Get(srv.URL)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	require.Empty(t, seenAuth)
+	require.Empty(t, seenCustom)
 }
 
 func TestBuildProxyConfig_DisabledIgnoresMalformedServerEnv(t *testing.T) {
 	grafanaCfg := backend.NewGrafanaCfg(map[string]string{
 		proxy.PluginSecureSocksProxyEnabled:       "true",
 		proxy.PluginSecureSocksProxyAllowInsecure: "not-a-bool",
+		featuretoggles.EnabledFeatures:            featuretoggles.PluginsForceTLS13,
 	})
 	ctx := backend.WithGrafanaConfig(context.Background(), grafanaCfg)
 	settings := backend.DataSourceInstanceSettings{
@@ -1112,10 +1174,14 @@ func TestBuildProxyConfig_DisabledIgnoresMalformedServerEnv(t *testing.T) {
 
 	cfg, err := buildProxyConfig(ctx, settings)
 	require.NoError(t, err)
-	require.Nil(t, cfg)
+	require.NotNil(t, cfg)
+	require.Nil(t, cfg.GRPCDialOption)
+	require.NotNil(t, cfg.HTTPClient)
+	defer cfg.HTTPClient.CloseIdleConnections()
+	assertTLS13OnlyAndVerifiesCert(t, cfg.HTTPClient)
 }
 
-func TestBuildProxyConfig_ServerProxyDisabledReturnsNil(t *testing.T) {
+func TestBuildProxyConfig_ServerProxyDisabledReturnsDirectHTTPClient(t *testing.T) {
 	grafanaCfg := backend.NewGrafanaCfg(map[string]string{
 		proxy.PluginSecureSocksProxyEnabled: "false",
 	})
@@ -1128,7 +1194,10 @@ func TestBuildProxyConfig_ServerProxyDisabledReturnsNil(t *testing.T) {
 
 	cfg, err := buildProxyConfig(ctx, settings)
 	require.NoError(t, err)
-	require.Nil(t, cfg)
+	require.NotNil(t, cfg)
+	require.Nil(t, cfg.GRPCDialOption)
+	require.NotNil(t, cfg.HTTPClient)
+	defer cfg.HTTPClient.CloseIdleConnections()
 }
 
 func TestBuildProxyConfig_Enabled(t *testing.T) {

@@ -1,6 +1,6 @@
 {
   "name": "googlecloud-logging-datasource",
-  "version": "1.9.1",
+  "version": "1.9.2",
   "description": "Backend Grafana plugin that enables visualization of GCP Cloud Logging logs in Grafana.",
   "scripts": {
     "build": "webpack -c ./.config/webpack/webpack.config.ts --env production",
@@ -74,7 +74,8 @@
     "serialize-javascript": "^7.0.4",
     "flatted": "^3.4.0",
     "**/picomatch": "^4.0.4",
-    "zod": "^4.6.7"
+    "zod": "^4.6.7",
+    "parse5": "~8.1.1"
   },
   "engines": {
     "node": ">=20"

@@ -61,22 +61,12 @@ You can then configure the data source with the `OAuth Passthrough` authenticati
 
 ### Universe Domain
 
-By default, the plugin restricts all API and OAuth2 token requests to `googleapis.com` (`https://oauth2.googleapis.com/token`). To prevent datasource configuration editors from redirecting credentials to untrusted hosts, non-default `universeDomain` values in datasource `jsonData` are rejected unless explicitly enabled on the Grafana server.
+By default, the plugin uses `googleapis.com` (`https://oauth2.googleapis.com/token`). To prevent datasource configuration editors from redirecting credentials to untrusted hosts, `universeDomain` is validated against a built-in allowlist of supported domains:
 
-If you are running in a Google Cloud environment with a custom universe domain (e.g., a sovereign or isolated cloud such as `s3nsapis.fr`), set the standard `GOOGLE_CLOUD_UNIVERSE_DOMAIN` environment variable on the Grafana server process:
+- `googleapis.com` (default when left empty)
+- `s3nsapis.fr`
 
-```sh
-GOOGLE_CLOUD_UNIVERSE_DOMAIN=s3nsapis.fr
-```
-
-On **Grafana 12.4 and later**, Grafana no longer forwards arbitrary host environment variables to backend plugins by default. Add this plugin's ID under `[plugins]` in `grafana.ini` so the plugin receives `GOOGLE_CLOUD_UNIVERSE_DOMAIN`:
-
-```ini
-[plugins]
-forward_host_env_vars = googlecloud-logging-datasource
-```
-
-Once `GOOGLE_CLOUD_UNIVERSE_DOMAIN` is configured on the server, you can leave **Universe Domain** empty in the data source settings (the plugin automatically uses the server environment value) or set it to the same domain. Any mismatched `universeDomain` or `tokenUri` value is rejected.
+Configure **Universe Domain** directly in the data source settings or via YAML provisioning (for example `universeDomain: s3nsapis.fr`). When set, `tokenUri` is restricted to the matching `https://oauth2.<universeDomain>/token` endpoint. Any other `universeDomain` or `tokenUri` value is rejected.
 
 ### Private Data Source Connect (PDC)
 
@@ -88,7 +78,7 @@ If your Grafana instance has the Secure SOCKS Proxy (`secureSocksDSProxyEnabled`
 2. Click "Add data source"
 3. Select "Google Cloud Logging"
 4. Provide credentials from your JWT file, either by uploading it using the file selector or by pasting its contents directly into the designated field
-5. Optionally, if you are using a non-default GCP universe domain, configure `GOOGLE_CLOUD_UNIVERSE_DOMAIN` on the Grafana server (see [Universe Domain](#universe-domain) above)
+5. Optionally, set **Universe Domain** if you are using a supported non-default GCP universe domain (see [Universe Domain](#universe-domain) above)
 6. Optionally, configure the **Project List Filter** to restrict which projects appear in the project dropdown (see [Project List Filter](#project-list-filter) below)
 7. Optionally, configure the **Log Bucket Filter** to include or exclude specific log buckets from the bucket dropdown (see [Log Bucket Filter](#log-bucket-filter) below)
 8. Click "Save & test" to test that logs can be queried from Cloud Logging
@@ -175,7 +165,7 @@ datasources:
       # Optional: filter log buckets (prefix with ! to exclude)
       # logBucketFilter: |
       #   !.*/_Default
-      # Optional: must match GOOGLE_CLOUD_UNIVERSE_DOMAIN on the Grafana server if non-default
+      # Optional: supported values are googleapis.com (default) and s3nsapis.fr
       # universeDomain: googleapis.com
 ```
 
