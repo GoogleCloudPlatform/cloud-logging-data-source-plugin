@@ -268,10 +268,20 @@ func TestProxyAuthCreds_UseSelfSignedJWT(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, rt.called, "self-signed JWT must not make network calls to token_uri")
 	require.Equal(t, 3, len(strings.Split(tok.Value, ".")), "expected a 3-segment self-signed JWT")
+
+	// When PDC is disabled (GRPCDialOption == nil), impersonation still routes
+	// through the provided HTTPClient instead of the default client.
+	impersonateRT := &failingRoundTripper{}
+	ts, err := NewImpersonationTokenSource(context.Background(), saJSON, "target@pdc-project.iam.gserviceaccount.com", "", &ProxyConfig{
+		HTTPClient: &http.Client{Transport: impersonateRT},
+	})
+	require.NoError(t, err)
+	_, err = ts.Token()
+	require.Error(t, err)
+	require.True(t, impersonateRT.called, "expected impersonation to use provided HTTPClient even without GRPCDialOption")
 }
 
-func TestNewClient_RejectsNonDefaultUniverseDomain(t *testing.T) {
-	t.Setenv(UniverseDomainEnvVar, "")
+func TestNewClient_RejectsDisallowedUniverseDomain(t *testing.T) {
 	ctx := context.Background()
 	badDomain := "attacker.example"
 
@@ -294,73 +304,88 @@ func TestNewClient_RejectsNonDefaultUniverseDomain(t *testing.T) {
 	require.ErrorContains(t, err, "universeDomain is restricted")
 }
 
-func TestResolveUniverseDomain_EnvOverride(t *testing.T) {
-	t.Run("default when env unset", func(t *testing.T) {
-		t.Setenv(UniverseDomainEnvVar, "")
+func TestResolveUniverseDomain_Allowlist(t *testing.T) {
+	t.Run("accepts empty and allowlisted domains", func(t *testing.T) {
+		require.Equal(t, []string{"googleapis.com", "s3nsapis.fr"}, AllowedUniverseDomains())
 
 		ud, err := ResolveUniverseDomain("")
 		require.NoError(t, err)
 		require.Equal(t, "", ud)
 
+		tokenURI, err := AllowedTokenURI("")
+		require.NoError(t, err)
+		require.Equal(t, "https://oauth2.googleapis.com/token", tokenURI)
+
 		ud, err = ResolveUniverseDomain(DefaultUniverseDomain)
 		require.NoError(t, err)
 		require.Equal(t, DefaultUniverseDomain, ud)
 
-		tokenURI, err := AllowedTokenURI()
+		tokenURI, err = AllowedTokenURI(DefaultUniverseDomain)
 		require.NoError(t, err)
 		require.Equal(t, "https://oauth2.googleapis.com/token", tokenURI)
 
-		_, err = ResolveUniverseDomain("s3nsapis.fr")
-		require.ErrorContains(t, err, "universeDomain is restricted")
-		require.ErrorContains(t, err, UniverseDomainEnvVar)
-	})
-
-	t.Run("allows operator-configured sovereign cloud domain and normalizes env", func(t *testing.T) {
-		t.Setenv(UniverseDomainEnvVar, " S3NSAPIS.FR ")
-
-		// Empty datasource universeDomain resolves to the server env domain.
-		ud, err := ResolveUniverseDomain("")
-		require.NoError(t, err)
-		require.Equal(t, "s3nsapis.fr", ud)
-
-		// Matching datasource universeDomain is accepted.
 		ud, err = ResolveUniverseDomain("s3nsapis.fr")
 		require.NoError(t, err)
 		require.Equal(t, "s3nsapis.fr", ud)
 
-		tokenURI, err := AllowedTokenURI()
+		tokenURI, err = AllowedTokenURI("s3nsapis.fr")
 		require.NoError(t, err)
 		require.Equal(t, "https://oauth2.s3nsapis.fr/token", tokenURI)
-
-		// Any other domain (including attacker domains or GDU) is rejected.
-		_, err = ResolveUniverseDomain("attacker.example")
-		require.ErrorContains(t, err, `universeDomain is restricted to "s3nsapis.fr"`)
-
-		_, err = ResolveUniverseDomain(DefaultUniverseDomain)
-		require.ErrorContains(t, err, `universeDomain is restricted to "s3nsapis.fr"`)
 	})
 
-	invalidEnvValues := []string{
+	t.Run("AllowedUniverseDomains returns a defensive copy", func(t *testing.T) {
+		domains := AllowedUniverseDomains()
+		domains[0] = "evil.example"
+		require.Equal(t, []string{"googleapis.com", "s3nsapis.fr"}, AllowedUniverseDomains())
+	})
+
+	t.Run("ignores GOOGLE_CLOUD_UNIVERSE_DOMAIN environment variable", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "custom-env.example")
+
+		ud, err := ResolveUniverseDomain("")
+		require.NoError(t, err)
+		require.Equal(t, "", ud)
+
+		_, err = ResolveUniverseDomain("custom-env.example")
+		require.ErrorContains(t, err, "universeDomain is restricted")
+	})
+
+	t.Run("empty universeDomain dials googleapis.com even when the environment variable is set", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "s3nsapis.fr")
+		// Keep the target stable on hosts that have a client certificate configured.
+		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+
+		client, err := NewClientWithAccessToken(context.Background(), "token", "", nil)
+		require.NoError(t, err)
+		defer client.Close()
+		require.Equal(t, "logging.googleapis.com:443", client.lClient.Connection().Target())
+	})
+
+	invalidDomains := []string{
+		"attacker.example",
+		"S3NSAPIS.FR",
+		" s3nsapis.fr ",
+		"GOOGLEAPIS.COM",
 		"https://s3nsapis.fr",
 		"s3nsapis.fr/evil",
 		"s3nsapis.fr:443",
 		"user@s3nsapis.fr",
 		"s3nsapis.fr.",
 		".s3nsapis.fr",
+		"googleapis.com.attacker.example",
 		"localhost",
 		"127.0.0.1",
 		"127.1",
 		"::1",
-		"bad_domain.example",
-		"a..b.example",
 	}
-	for _, bad := range invalidEnvValues {
-		t.Run("rejects invalid env "+bad, func(t *testing.T) {
-			t.Setenv(UniverseDomainEnvVar, bad)
-			_, err := ResolveUniverseDomain("")
-			require.ErrorContains(t, err, "invalid GOOGLE_CLOUD_UNIVERSE_DOMAIN")
-			// Never echo raw env values back into user-facing errors.
+	for _, bad := range invalidDomains {
+		t.Run("rejects "+bad, func(t *testing.T) {
+			_, err := ResolveUniverseDomain(bad)
+			require.ErrorContains(t, err, "universeDomain is restricted")
 			require.NotContains(t, err.Error(), bad)
+
+			_, err = AllowedTokenURI(bad)
+			require.ErrorContains(t, err, "universeDomain is restricted")
 		})
 	}
 }

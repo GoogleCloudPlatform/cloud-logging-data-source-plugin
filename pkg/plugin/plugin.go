@@ -33,6 +33,7 @@ import (
 	"github.com/grafana/grafana-plugin-sdk-go/backend/httpclient"
 	"github.com/grafana/grafana-plugin-sdk-go/backend/instancemgmt"
 	"github.com/grafana/grafana-plugin-sdk-go/backend/log"
+	"github.com/grafana/grafana-plugin-sdk-go/backend/proxy"
 	"github.com/grafana/grafana-plugin-sdk-go/data"
 	"github.com/grafana/grafana-plugin-sdk-go/experimental/featuretoggles"
 	golangproxy "golang.org/x/net/proxy"
@@ -69,8 +70,8 @@ type config struct {
 }
 
 // toServiceAccountJSON creates the serviceAccountJSON bytes from the config
-// fields. token_uri is pinned to the server-trusted OAuth2 endpoint so a user
-// with datasources:write cannot redirect SA-signed JWT assertions to an
+// fields. token_uri is pinned to the allowlisted universe's OAuth2 endpoint so
+// a user with datasources:write cannot redirect SA-signed JWT assertions to an
 // arbitrary host.
 func (c config) toServiceAccountJSON(privateKey string) ([]byte, error) {
 	resolvedUD, tokenURI, err := c.validateEndpoints()
@@ -89,15 +90,15 @@ func (c config) toServiceAccountJSON(privateKey string) ([]byte, error) {
 
 // validateEndpoints rejects jsonData endpoint values that could cause Google
 // client libraries to send credentials to an untrusted host. jsonData is
-// writable by any Grafana user with datasources:write, so tokenUri and
-// universeDomain must match the server-trusted universe domain (googleapis.com
-// by default, or GOOGLE_CLOUD_UNIVERSE_DOMAIN when set on the Grafana server).
+// writable by any Grafana user with datasources:write, so universeDomain must
+// be empty or in cloudlogging.AllowedUniverseDomains, and tokenUri must be
+// empty or the matching https://oauth2.<universeDomain>/token endpoint.
 func (c config) validateEndpoints() (resolvedUD string, tokenURI string, err error) {
 	resolvedUD, err = cloudlogging.ResolveUniverseDomain(c.UniverseDomain)
 	if err != nil {
 		return "", "", err
 	}
-	tokenURI, err = cloudlogging.AllowedTokenURI()
+	tokenURI, err = cloudlogging.AllowedTokenURI(resolvedUD)
 	if err != nil {
 		return "", "", err
 	}
@@ -223,12 +224,35 @@ func NewCloudLoggingDatasource(ctx context.Context, settings backend.DataSourceI
 	}, nil
 }
 
-// buildProxyConfig builds gRPC and HTTP proxy settings when Grafana's Secure
-// SOCKS Proxy (Private Data Source Connect / PDC) is enabled on both the
-// Grafana instance and this data source.
+// contextWithoutProxyConfig returns ctx with the server-level Secure SOCKS
+// Proxy enablement key stripped so settings.HTTPClientOptions does not parse or
+// fail on malformed server proxy settings when PDC is not enabled for this
+// datasource.
+func contextWithoutProxyConfig(ctx context.Context) context.Context {
+	cfg := backend.GrafanaConfigFromContext(ctx)
+	if cfg == nil {
+		return ctx
+	}
+	src := cfg.Config()
+	if len(src) == 0 {
+		return ctx
+	}
+	copied := make(map[string]string, len(src))
+	for k, v := range src {
+		if k == proxy.PluginSecureSocksProxyEnabled {
+			continue
+		}
+		copied[k] = v
+	}
+	return backend.WithGrafanaConfig(ctx, backend.NewGrafanaCfg(copied))
+}
+
+// buildProxyConfig builds the scoped Grafana SDK HTTP client used for Google
+// authentication requests (JWT, GCE/ADC, and service account impersonation),
+// and adds gRPC/HTTP Secure SOCKS Proxy (Private Data Source Connect / PDC)
+// settings when PDC is enabled on both the Grafana instance and this data
+// source.
 func buildProxyConfig(ctx context.Context, settings backend.DataSourceInstanceSettings) (*cloudlogging.ProxyConfig, error) {
-	// Short-circuit before calling settings.ProxyClient(ctx) so malformed
-	// server-level proxy env vars never break datasources that have not enabled PDC.
 	var dsProxy struct {
 		EnableSecureSocksProxy bool `json:"enableSecureSocksProxy"`
 	}
@@ -237,54 +261,64 @@ func buildProxyConfig(ctx context.Context, settings backend.DataSourceInstanceSe
 			return nil, err
 		}
 	}
-	if !dsProxy.EnableSecureSocksProxy {
-		return nil, nil
+
+	var grpcDialOpt grpc.DialOption
+	usePDC := false
+	if dsProxy.EnableSecureSocksProxy {
+		proxyClient, err := settings.ProxyClient(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if !proxyClient.SecureSocksProxyEnabled() {
+			log.DefaultLogger.Warn("Secure SOCKS Proxy is enabled on the data source, but disabled on the Grafana instance; connecting directly")
+		} else {
+			socksDialer, err := proxyClient.NewSecureSocksProxyContextDialer()
+			if err != nil {
+				return nil, fmt.Errorf("create secure socks proxy dialer: %w", err)
+			}
+			grpcDialOpt = grpc.WithContextDialer(func(dialCtx context.Context, addr string) (net.Conn, error) {
+				if ctxDialer, ok := socksDialer.(golangproxy.ContextDialer); ok {
+					return ctxDialer.DialContext(dialCtx, "tcp", addr)
+				}
+				return socksDialer.Dial("tcp", addr)
+			})
+			usePDC = true
+		}
 	}
 
-	proxyClient, err := settings.ProxyClient(ctx)
-	if err != nil {
-		return nil, err
+	// When PDC is not active, skip parsing server-level proxy keys so malformed
+	// proxy settings never break datasources that have not enabled PDC.
+	httpCtx := ctx
+	if !usePDC {
+		httpCtx = contextWithoutProxyConfig(ctx)
 	}
-	if !proxyClient.SecureSocksProxyEnabled() {
-		log.DefaultLogger.Warn("Secure SOCKS Proxy is enabled on the data source, but disabled on the Grafana instance; connecting directly")
-		return nil, nil
-	}
-
-	socksDialer, err := proxyClient.NewSecureSocksProxyContextDialer()
-	if err != nil {
-		return nil, fmt.Errorf("create secure socks proxy dialer: %w", err)
-	}
-
-	httpOpts, err := settings.HTTPClientOptions(ctx)
+	httpOpts, err := settings.HTTPClientOptions(httpCtx)
 	if err != nil {
 		return nil, fmt.Errorf("get http client options: %w", err)
 	}
-	// Scope the proxy HTTP client strictly to proxy/timeout (and server TLS 1.3
-	// policy) so datasource BasicAuth or custom HTTP headers never leak onto
-	// Google OAuth2 / IAMCredentials token requests.
-	proxyHTTPOpts := httpclient.Options{
-		Timeouts:     httpOpts.Timeouts,
-		ProxyOptions: httpOpts.ProxyOptions,
+	// Scope the auth HTTP client strictly to timeouts, optional PDC proxy, and
+	// server TLS 1.3 policy so datasource BasicAuth, custom HTTP headers, or
+	// tlsSkipVerify never apply to Google OAuth2 / IAMCredentials token requests.
+	authHTTPOpts := httpclient.Options{
+		Timeouts: httpOpts.Timeouts,
+	}
+	if usePDC {
+		authHTTPOpts.ProxyOptions = httpOpts.ProxyOptions
 	}
 	if cfg := backend.GrafanaConfigFromContext(ctx); cfg != nil && cfg.FeatureToggles().IsEnabled(featuretoggles.PluginsForceTLS13) {
-		proxyHTTPOpts.TLS = &httpclient.TLSOptions{
+		authHTTPOpts.TLS = &httpclient.TLSOptions{
 			MinVersion: tls.VersionTLS13,
 			MaxVersion: tls.VersionTLS13,
 		}
 	}
-	httpClient, err := httpclient.New(proxyHTTPOpts)
+	httpClient, err := httpclient.New(authHTTPOpts)
 	if err != nil {
-		return nil, fmt.Errorf("create proxy http client: %w", err)
+		return nil, fmt.Errorf("create auth http client: %w", err)
 	}
 
 	return &cloudlogging.ProxyConfig{
-		GRPCDialOption: grpc.WithContextDialer(func(dialCtx context.Context, addr string) (net.Conn, error) {
-			if ctxDialer, ok := socksDialer.(golangproxy.ContextDialer); ok {
-				return ctxDialer.DialContext(dialCtx, "tcp", addr)
-			}
-			return socksDialer.Dial("tcp", addr)
-		}),
-		HTTPClient: httpClient,
+		GRPCDialOption: grpcDialOpt,
+		HTTPClient:     httpClient,
 	}, nil
 }
 

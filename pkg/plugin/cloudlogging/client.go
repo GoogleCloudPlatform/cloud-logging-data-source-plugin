@@ -19,10 +19,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"net"
 	"net/http"
-	"os"
-	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -54,106 +52,58 @@ const (
 	testConnectionTimeout = time.Minute * 1
 	// DefaultUniverseDomain is the default Google Cloud universe domain.
 	DefaultUniverseDomain = "googleapis.com"
-	// UniverseDomainEnvVar is the server-operator environment variable used to
-	// opt a Grafana instance into a non-default Google Cloud universe domain
-	// (e.g., sovereign clouds).
-	UniverseDomainEnvVar = "GOOGLE_CLOUD_UNIVERSE_DOMAIN"
 )
 
-// universeDomainPattern matches a strict lowercase DNS domain name consisting
-// of at least two dot-separated RFC 1123 labels (no scheme, port, path,
-// userinfo, whitespace, or trailing dot).
-var universeDomainPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$`)
-
-func isValidUniverseDomainHost(host string) bool {
-	if len(host) == 0 || len(host) > 253 {
-		return false
-	}
-	if net.ParseIP(host) != nil {
-		return false
-	}
-	lastDot := strings.LastIndexByte(host, '.')
-	if lastDot < 0 {
-		return false
-	}
-	// Reject all-numeric TLDs (such as non-canonical IPv4 literals like "127.1").
-	tld := host[lastDot+1:]
-	allDigits := true
-	for i := 0; i < len(tld); i++ {
-		if tld[i] < '0' || tld[i] > '9' {
-			allDigits = false
-			break
-		}
-	}
-	if allDigits {
-		return false
-	}
-	return universeDomainPattern.MatchString(host)
+// allowedUniverseDomains is the built-in allowlist of Google Cloud and
+// sovereign cloud universe domains permitted in datasource configuration.
+var allowedUniverseDomains = []string{
+	DefaultUniverseDomain,
+	"s3nsapis.fr",
 }
 
-func allowedUniverseDomain() (domain string, fromEnv bool, err error) {
-	raw := strings.TrimSpace(os.Getenv(UniverseDomainEnvVar))
-	if raw == "" {
-		return DefaultUniverseDomain, false, nil
-	}
-	normalized := strings.ToLower(raw)
-	if !isValidUniverseDomainHost(normalized) {
-		return "", false, fmt.Errorf("invalid %s environment variable: must be a valid DNS domain name", UniverseDomainEnvVar)
-	}
-	return normalized, true, nil
+// AllowedUniverseDomains returns a copy of the permitted universe domains.
+func AllowedUniverseDomains() []string {
+	out := make([]string, len(allowedUniverseDomains))
+	copy(out, allowedUniverseDomains)
+	return out
 }
 
-// AllowedUniverseDomain returns the single universe domain permitted for this
-// Grafana server: the GOOGLE_CLOUD_UNIVERSE_DOMAIN environment variable when
-// set by the server operator, otherwise DefaultUniverseDomain ("googleapis.com").
-func AllowedUniverseDomain() (string, error) {
-	domain, _, err := allowedUniverseDomain()
-	return domain, err
-}
-
-// AllowedTokenURI returns the canonical OAuth2 token endpoint for the server's
-// allowed universe domain (e.g., "https://oauth2.googleapis.com/token").
-func AllowedTokenURI() (string, error) {
-	ud, _, err := allowedUniverseDomain()
+// AllowedTokenURI returns the canonical OAuth2 token endpoint for the given
+// allowed universe domain (defaulting to DefaultUniverseDomain when empty).
+func AllowedTokenURI(universeDomain string) (string, error) {
+	resolved, err := ResolveUniverseDomain(universeDomain)
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("https://oauth2.%s/token", ud), nil
+	if resolved == "" {
+		resolved = DefaultUniverseDomain
+	}
+	return fmt.Sprintf("https://oauth2.%s/token", resolved), nil
 }
 
 // ResolveUniverseDomain validates a datasource-configured universeDomain
-// against the server-trusted AllowedUniverseDomain.
+// against the built-in allowlist (AllowedUniverseDomains).
 //
 // Because datasource jsonData is writable by Grafana users with
 // datasources:write, arbitrary universeDomain values would redirect
-// credentialed requests to untrusted hosts. Only "" or the exact allowed
-// universe domain is permitted. When GOOGLE_CLOUD_UNIVERSE_DOMAIN is set by
-// the server operator, an empty configured value resolves to that domain so
-// service-account JSON and client options remain consistent.
+// credentialed requests to untrusted hosts. Only "" (meaning the default
+// googleapis.com) or an exact match in allowedUniverseDomains is permitted.
 func ResolveUniverseDomain(configured string) (string, error) {
-	allowed, fromEnv, err := allowedUniverseDomain()
-	if err != nil {
-		return "", err
+	if configured == "" {
+		return "", nil
 	}
-	if configured != "" && configured != allowed {
-		if !fromEnv {
-			return "", fmt.Errorf(
-				"universeDomain is restricted to %q; to use a custom universe domain, set the %s environment variable on the Grafana server",
-				allowed, UniverseDomainEnvVar,
-			)
-		}
-		return "", fmt.Errorf("universeDomain is restricted to %q (configured via %s)", allowed, UniverseDomainEnvVar)
-	}
-	if configured == "" && fromEnv {
-		return allowed, nil
+	if !slices.Contains(allowedUniverseDomains, configured) {
+		return "", fmt.Errorf("universeDomain is restricted to: %s", strings.Join(allowedUniverseDomains, ", "))
 	}
 	return configured, nil
 }
 
 var defaultAuthScopes = []string{"https://www.googleapis.com/auth/cloud-platform.read-only"}
 
-// ProxyConfig holds optional Private Data Source Connect (PDC) proxy settings.
-// When nil, all GCP API and OAuth2 token requests connect directly.
+// ProxyConfig holds the optional Grafana SDK HTTP client used for Google
+// authentication requests (JWT, GCE/ADC, and service account impersonation)
+// and, when Private Data Source Connect (PDC) is enabled, the gRPC dial option
+// and SOCKS5-proxied HTTP client.
 type ProxyConfig struct {
 	GRPCDialOption grpc.DialOption
 	HTTPClient     *http.Client
@@ -186,9 +136,12 @@ type Client struct {
 	configClient *logging.ConfigClient
 }
 
+// universeDomainOpts always sets the universe domain explicitly. Without the
+// option, the Google client libraries fall back to the
+// GOOGLE_CLOUD_UNIVERSE_DOMAIN environment variable of the plugin process.
 func universeDomainOpts(universeDomain string) []option.ClientOption {
 	if universeDomain == "" {
-		return nil
+		universeDomain = DefaultUniverseDomain
 	}
 	return []option.ClientOption{option.WithUniverseDomain(universeDomain)}
 }
@@ -275,7 +228,9 @@ func NewClientWithGCE(ctx context.Context, universeDomain string, proxyCfg *Prox
 		option.WithUserAgent("googlecloud-logging-datasource"),
 	}
 	if proxyCfg != nil && proxyCfg.HTTPClient != nil {
-		creds, err := proxyAuthCreds(nil, resolvedUD, proxyCfg.HTTPClient, defaultAuthScopes, false)
+		// Self-signed JWTs only apply when ADC resolves to a service account
+		// key file; they avoid a token request to oauth2.googleapis.com.
+		creds, err := proxyAuthCreds(nil, resolvedUD, proxyCfg.HTTPClient, defaultAuthScopes, true)
 		if err != nil {
 			return nil, err
 		}
