@@ -350,6 +350,17 @@ func TestResolveUniverseDomain_Allowlist(t *testing.T) {
 		require.ErrorContains(t, err, "universeDomain is restricted")
 	})
 
+	t.Run("empty universeDomain dials googleapis.com even when the environment variable is set", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "s3nsapis.fr")
+		// Keep the target stable on hosts that have a client certificate configured.
+		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+
+		client, err := NewClientWithAccessToken(context.Background(), "token", "", nil)
+		require.NoError(t, err)
+		defer client.Close()
+		require.Equal(t, "logging.googleapis.com:443", client.lClient.Connection().Target())
+	})
+
 	invalidDomains := []string{
 		"attacker.example",
 		"S3NSAPIS.FR",

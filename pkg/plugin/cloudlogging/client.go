@@ -136,9 +136,12 @@ type Client struct {
 	configClient *logging.ConfigClient
 }
 
+// universeDomainOpts always sets the universe domain explicitly. Without the
+// option, the Google client libraries fall back to the
+// GOOGLE_CLOUD_UNIVERSE_DOMAIN environment variable of the plugin process.
 func universeDomainOpts(universeDomain string) []option.ClientOption {
 	if universeDomain == "" {
-		return nil
+		universeDomain = DefaultUniverseDomain
 	}
 	return []option.ClientOption{option.WithUniverseDomain(universeDomain)}
 }
@@ -225,7 +228,9 @@ func NewClientWithGCE(ctx context.Context, universeDomain string, proxyCfg *Prox
 		option.WithUserAgent("googlecloud-logging-datasource"),
 	}
 	if proxyCfg != nil && proxyCfg.HTTPClient != nil {
-		creds, err := proxyAuthCreds(nil, resolvedUD, proxyCfg.HTTPClient, defaultAuthScopes, false)
+		// Self-signed JWTs only apply when ADC resolves to a service account
+		// key file; they avoid a token request to oauth2.googleapis.com.
+		creds, err := proxyAuthCreds(nil, resolvedUD, proxyCfg.HTTPClient, defaultAuthScopes, true)
 		if err != nil {
 			return nil, err
 		}
