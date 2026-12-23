@@ -1,6 +1,11 @@
 module github.com/GoogleCloudPlatform/cloud-logging-data-source-plugin
 
-go 1.27.5
+// Grafana's plugin validator scans this module with its own Go version, and a
+// newer version on the go line fails the catalog submission. Raise the toolchain
+// line instead to build with a newer Go release.
+go 1.27.0
+
+toolchain go1.27.5
 
 require (
 	cloud.google.com/go/auth v0.24.1
