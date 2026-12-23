@@ -5,7 +5,7 @@
 * **Improvements:**
   * Use the scoped Grafana SDK HTTP client (applying Grafana's timeout settings and `pluginsForceTLS13` server policy while excluding datasource BasicAuth, custom headers, and `tlsSkipVerify`) for Google authentication requests (JWT, GCE/ADC, and service account impersonation) even when Private Data Source Connect (PDC) is not enabled.
 * **Dependencies:**
-  * Raise the `go` directive in `go.mod` from `1.26.6` to `1.27.5` to match the release Go toolchain used in `release.yml`.
+  * Raise the `go` directive in `go.mod` from `1.26.6` to `1.27.0`, and add `toolchain go1.27.5` to match the release Go toolchain used in `release.yml`.
   * Pin transitive test-only dependency `parse5` to `~8.1.1` (resolving `CVE-2026-133245` flagged by `osv-scanner` during Grafana plugin validation).
 * **Upgrade Notes:**
   * **Custom Universe Domain:** `GOOGLE_CLOUD_UNIVERSE_DOMAIN` is no longer read by the plugin. For S3NS (`s3nsapis.fr`), set `universeDomain: s3nsapis.fr` directly in the data source settings or provisioning YAML (an empty `universeDomain` now always defaults to `googleapis.com`), and you can remove `GOOGLE_CLOUD_UNIVERSE_DOMAIN` (and `forward_host_env_vars` if it was only added for it).
