@@ -16,16 +16,20 @@ package cloudlogging
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"cloud.google.com/go/auth"
 	"cloud.google.com/go/auth/credentials"
+	"cloud.google.com/go/compute/metadata"
 	logging "cloud.google.com/go/logging/apiv2"
 	resourcemanager "cloud.google.com/go/resourcemanager/apiv3"
 	resourcemanagerpb "cloud.google.com/go/resourcemanager/apiv3/resourcemanagerpb"
@@ -93,20 +97,23 @@ func ResolveUniverseDomain(configured string) (string, error) {
 		return "", nil
 	}
 	if !slices.Contains(allowedUniverseDomains, configured) {
-		return "", fmt.Errorf("universeDomain is restricted to: %s", strings.Join(allowedUniverseDomains, ", "))
+		return "", newValidationError("universeDomain is restricted to: %s", strings.Join(allowedUniverseDomains, ", "))
 	}
 	return configured, nil
 }
 
+const cloudPlatformScope = "https://www.googleapis.com/auth/cloud-platform"
+
 var defaultAuthScopes = []string{"https://www.googleapis.com/auth/cloud-platform.read-only"}
 
-// ProxyConfig holds the optional Grafana SDK HTTP client used for Google
-// authentication requests (JWT, GCE/ADC, and service account impersonation)
-// and, when Private Data Source Connect (PDC) is enabled, the gRPC dial option
-// and SOCKS5-proxied HTTP client.
+// ProxyConfig holds the scoped Grafana SDK HTTP clients used for Google
+// authentication requests (JWT, ADC/WIF, and service account impersonation)
+// and link-local GCE metadata lookups, plus the gRPC dial option when Private
+// Data Source Connect (PDC) is enabled.
 type ProxyConfig struct {
-	GRPCDialOption grpc.DialOption
-	HTTPClient     *http.Client
+	GRPCDialOption     grpc.DialOption
+	HTTPClient         *http.Client
+	MetadataHTTPClient *http.Client
 }
 
 // API implements the methods we need to query logs and list projects from GCP
@@ -153,17 +160,180 @@ func proxyGRPCOpts(proxyCfg *ProxyConfig) []option.ClientOption {
 	return []option.ClientOption{option.WithGRPCDialOption(proxyCfg.GRPCDialOption)}
 }
 
-func proxyAuthCreds(jsonCreds []byte, universeDomain string, httpClient *http.Client, scopes []string, useSelfSignedJWT bool) (*auth.Credentials, error) {
+type metadataTokenProvider struct {
+	client *metadata.Client
+	scopes []string
+}
+
+// computeTokenMetadata is the token metadata cloud.google.com/go/auth sets on
+// its own GCE metadata server tokens. The auth gRPC and HTTP transports skip
+// their per-request universe-domain check for tokens marked this way, so
+// without it every RPC would query the metadata server's universe domain.
+var computeTokenMetadata = map[string]interface{}{
+	"auth.google.tokenSource":    "compute-metadata",
+	"auth.google.serviceAccount": "default",
+}
+
+// metadataUniverseDomainTimeout matches the timeout cloud.google.com/go/auth
+// applies to universe domain lookups on the metadata server.
+const metadataUniverseDomainTimeout = time.Second
+
+func (p *metadataTokenProvider) Token(ctx context.Context) (*auth.Token, error) {
+	suffix := "instance/service-accounts/default/token"
+	if len(p.scopes) > 0 {
+		v := url.Values{}
+		v.Set("scopes", strings.Join(p.scopes, ","))
+		suffix += "?" + v.Encode()
+	}
+	tokenJSON, err := p.client.GetWithContext(ctx, suffix)
+	if err != nil {
+		return nil, fmt.Errorf("metadata: cannot fetch token: %w", err)
+	}
+	var res struct {
+		AccessToken  string `json:"access_token"`
+		ExpiresInSec int    `json:"expires_in"`
+		TokenType    string `json:"token_type"`
+	}
+	if err := json.Unmarshal([]byte(tokenJSON), &res); err != nil {
+		return nil, fmt.Errorf("metadata: invalid token response: %w", err)
+	}
+	if res.AccessToken == "" || res.ExpiresInSec <= 0 {
+		return nil, errors.New("metadata: incomplete token response")
+	}
+	return &auth.Token{
+		Value:    res.AccessToken,
+		Type:     res.TokenType,
+		Expiry:   time.Now().Add(time.Duration(res.ExpiresInSec) * time.Second),
+		Metadata: computeTokenMetadata,
+	}, nil
+}
+
+// metadataUniverseDomainProvider reads the universe domain from the metadata
+// server once and caches it (failed lookups are retried on the next call),
+// like cloud.google.com/go/auth's own GCE universe domain provider.
+type metadataUniverseDomainProvider struct {
+	client *metadata.Client
+	mu     sync.Mutex
+	value  string
+}
+
+func (p *metadataUniverseDomainProvider) GetProperty(ctx context.Context) (string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.value != "" {
+		return p.value, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, metadataUniverseDomainTimeout)
+	defer cancel()
+	ud, err := p.client.GetWithContext(ctx, "universe/universe-domain")
+	if err != nil {
+		var notDefined metadata.NotDefinedError
+		if !errors.As(err, &notDefined) {
+			return "", err
+		}
+		ud = ""
+	}
+	ud = strings.TrimSpace(ud)
+	if ud == "" {
+		ud = DefaultUniverseDomain
+	}
+	p.value = ud
+	return ud, nil
+}
+
+func newMetadataCredentials(mc *metadata.Client, scopes []string) *auth.Credentials {
+	tp := auth.NewCachedTokenProvider(&metadataTokenProvider{
+		client: mc,
+		scopes: slices.Clone(scopes),
+	}, nil)
+	return auth.NewCredentials(&auth.CredentialsOptions{
+		TokenProvider: tp,
+		ProjectIDProvider: auth.CredentialsPropertyFunc(func(ctx context.Context) (string, error) {
+			return mc.ProjectIDWithContext(ctx)
+		}),
+		UniverseDomainProvider: &metadataUniverseDomainProvider{client: mc},
+	})
+}
+
+// usesCertificateCredentialSource reports whether credsJSON is an
+// external_account (workload identity federation) configuration whose subject
+// token is an X.509 workload certificate.
+func usesCertificateCredentialSource(credsJSON []byte) bool {
+	var f struct {
+		Type             string `json:"type"`
+		CredentialSource *struct {
+			Certificate json.RawMessage `json:"certificate"`
+		} `json:"credential_source"`
+	}
+	if err := json.Unmarshal(credsJSON, &f); err != nil {
+		return false
+	}
+	if f.Type != string(credentials.ExternalAccount) || f.CredentialSource == nil {
+		return false
+	}
+	cert := strings.TrimSpace(string(f.CredentialSource.Certificate))
+	return cert != "" && cert != "null"
+}
+
+func proxyAuthCreds(jsonCreds []byte, universeDomain string, authHTTPClient, metadataHTTPClient *http.Client, scopes []string, useSelfSignedJWT bool) (*auth.Credentials, error) {
 	detectOpts := &credentials.DetectOptions{
 		Scopes:           scopes,
-		Client:           httpClient,
+		Client:           authHTTPClient,
 		UniverseDomain:   universeDomain,
 		UseSelfSignedJWT: useSelfSignedJWT,
 	}
 	if jsonCreds != nil {
 		return credentials.NewCredentialsFromJSON(credentials.ServiceAccount, jsonCreds, detectOpts)
 	}
-	return credentials.DetectDefault(detectOpts)
+	creds, err := credentials.DetectDefault(detectOpts)
+	if err != nil {
+		return nil, err
+	}
+	// credentials.DetectDefault hardcodes UseDefaultClient: true on its GCE
+	// metadata client (ignoring detectOpts.Client). When ADC resolves to the
+	// compute metadata server (JSON is nil), replace it with a metadata.Client
+	// backed by Grafana's SDK metadataHTTPClient so token fetches, project ID
+	// lookups, and universe domain reads also use the SDK client.
+	if creds.JSON() == nil {
+		if metadataHTTPClient == nil {
+			return nil, errors.New("metadata http client is required")
+		}
+		return newMetadataCredentials(metadata.NewClient(metadataHTTPClient), scopes), nil
+	}
+	// X.509 workload identity federation exchanges the workload certificate
+	// with STS over mTLS. When DetectOptions.Client is set, the auth library
+	// uses that client as is (without the certificate) for configurations that
+	// use use_default_certificate_config, so rebuild these credentials without Client.
+	if usesCertificateCredentialSource(creds.JSON()) {
+		certOpts := *detectOpts
+		certOpts.Client = nil
+		return credentials.NewCredentialsFromJSON(credentials.ExternalAccount, creds.JSON(), &certOpts)
+	}
+	return creds, nil
+}
+
+// DefaultProject resolves the default GCP project from Application Default
+// Credentials or the GCE metadata server using Grafana's SDK HTTP clients and
+// verifies that a credential token can be obtained.
+func DefaultProject(ctx context.Context, authHTTPClient, metadataHTTPClient *http.Client) (string, error) {
+	if authHTTPClient == nil {
+		return "", errors.New("auth http client is required")
+	}
+	if metadataHTTPClient == nil {
+		return "", errors.New("metadata http client is required")
+	}
+	creds, err := proxyAuthCreds(nil, "", authHTTPClient, metadataHTTPClient, defaultAuthScopes, true)
+	if err != nil {
+		return "", err
+	}
+	tok, err := creds.Token(ctx)
+	if err != nil {
+		return "", err
+	}
+	if tok == nil || tok.Value == "" {
+		return "", errors.New("credentials: failed to validate GCP credentials")
+	}
+	return creds.ProjectID(ctx)
 }
 
 // newClientFromOpts builds the three GCP clients that back Client. If any
@@ -198,19 +368,18 @@ func NewClient(ctx context.Context, jsonCreds []byte, universeDomain string, pro
 	if err != nil {
 		return nil, err
 	}
+	if proxyCfg == nil || proxyCfg.HTTPClient == nil {
+		return nil, errors.New("auth http client is required")
+	}
+	// Use self-signed JWTs (matching direct EnableJwtWithScope behavior) so
+	// direct JWT+PDC avoids an extra 2LO round-trip to oauth2.googleapis.com.
+	creds, err := proxyAuthCreds(jsonCreds, resolvedUD, proxyCfg.HTTPClient, nil, defaultAuthScopes, true)
+	if err != nil {
+		return nil, err
+	}
 	opts := []option.ClientOption{
 		option.WithUserAgent("googlecloud-logging-datasource"),
-	}
-	if proxyCfg != nil && proxyCfg.HTTPClient != nil {
-		// Use self-signed JWTs (matching direct EnableJwtWithScope behavior) so
-		// direct JWT+PDC avoids an extra 2LO round-trip to oauth2.googleapis.com.
-		creds, err := proxyAuthCreds(jsonCreds, resolvedUD, proxyCfg.HTTPClient, defaultAuthScopes, true)
-		if err != nil {
-			return nil, err
-		}
-		opts = append(opts, option.WithAuthCredentials(creds))
-	} else {
-		opts = append(opts, option.WithCredentialsJSON(jsonCreds))
+		option.WithAuthCredentials(creds),
 	}
 	opts = append(opts, universeDomainOpts(resolvedUD)...)
 	opts = append(opts, proxyGRPCOpts(proxyCfg)...)
@@ -224,17 +393,21 @@ func NewClientWithGCE(ctx context.Context, universeDomain string, proxyCfg *Prox
 	if err != nil {
 		return nil, err
 	}
+	if proxyCfg == nil || proxyCfg.HTTPClient == nil {
+		return nil, errors.New("auth http client is required")
+	}
+	if proxyCfg.MetadataHTTPClient == nil {
+		return nil, errors.New("metadata http client is required")
+	}
+	// Self-signed JWTs only apply when ADC resolves to a service account
+	// key file; they avoid a token request to oauth2.googleapis.com.
+	creds, err := proxyAuthCreds(nil, resolvedUD, proxyCfg.HTTPClient, proxyCfg.MetadataHTTPClient, defaultAuthScopes, true)
+	if err != nil {
+		return nil, err
+	}
 	opts := []option.ClientOption{
 		option.WithUserAgent("googlecloud-logging-datasource"),
-	}
-	if proxyCfg != nil && proxyCfg.HTTPClient != nil {
-		// Self-signed JWTs only apply when ADC resolves to a service account
-		// key file; they avoid a token request to oauth2.googleapis.com.
-		creds, err := proxyAuthCreds(nil, resolvedUD, proxyCfg.HTTPClient, defaultAuthScopes, true)
-		if err != nil {
-			return nil, err
-		}
-		opts = append(opts, option.WithAuthCredentials(creds))
+		option.WithAuthCredentials(creds),
 	}
 	opts = append(opts, universeDomainOpts(resolvedUD)...)
 	opts = append(opts, proxyGRPCOpts(proxyCfg)...)
@@ -244,34 +417,46 @@ func NewClientWithGCE(ctx context.Context, universeDomain string, proxyCfg *Prox
 
 // NewImpersonationTokenSource builds the OAuth2 token source used for service
 // account impersonation, routing token and IAMCredentials HTTP calls through
-// proxyCfg.HTTPClient (preserving its Timeout) when configured.
+// proxyCfg.HTTPClient (and metadata calls through proxyCfg.MetadataHTTPClient
+// when jsonCreds is nil).
 func NewImpersonationTokenSource(ctx context.Context, jsonCreds []byte, impersonateSA string, universeDomain string, proxyCfg *ProxyConfig) (oauth2.TokenSource, error) {
 	resolvedUD, err := ResolveUniverseDomain(universeDomain)
 	if err != nil {
 		return nil, err
 	}
-	impersonateOpts := append([]option.ClientOption{}, universeDomainOpts(resolvedUD)...)
-
-	if proxyCfg != nil && proxyCfg.HTTPClient != nil {
-		baseCreds, credErr := proxyAuthCreds(jsonCreds, resolvedUD, proxyCfg.HTTPClient, []string{"https://www.googleapis.com/auth/cloud-platform"}, false)
-		if credErr != nil {
-			return nil, credErr
-		}
-		baseAuthOpts := append([]option.ClientOption{
-			option.WithAuthCredentials(baseCreds),
-			option.WithScopes("https://www.googleapis.com/auth/cloud-platform"),
-		}, universeDomainOpts(resolvedUD)...)
-		authTransport, transportErr := htransport.NewTransport(ctx, proxyCfg.HTTPClient.Transport, baseAuthOpts...)
-		if transportErr != nil {
-			return nil, transportErr
-		}
-		impersonateOpts = append(impersonateOpts, option.WithHTTPClient(&http.Client{
-			Transport: authTransport,
-			Timeout:   proxyCfg.HTTPClient.Timeout,
-		}))
-	} else if jsonCreds != nil {
-		impersonateOpts = append(impersonateOpts, option.WithCredentialsJSON(jsonCreds))
+	if impersonateSA == "" {
+		return nil, newValidationError("impersonate: a target service account must be provided")
 	}
+	if proxyCfg == nil || proxyCfg.HTTPClient == nil {
+		return nil, errors.New("auth http client is required")
+	}
+	if proxyCfg.HTTPClient.Transport == nil {
+		return nil, errors.New("auth http client transport is required")
+	}
+	if jsonCreds == nil && proxyCfg.MetadataHTTPClient == nil {
+		return nil, errors.New("metadata http client is required")
+	}
+
+	baseCreds, credErr := proxyAuthCreds(jsonCreds, resolvedUD, proxyCfg.HTTPClient, proxyCfg.MetadataHTTPClient, []string{cloudPlatformScope}, false)
+	if credErr != nil {
+		return nil, credErr
+	}
+	baseAuthOpts := append([]option.ClientOption{
+		option.WithAuthCredentials(baseCreds),
+		option.WithScopes(cloudPlatformScope),
+	}, universeDomainOpts(resolvedUD)...)
+	authTransport, transportErr := htransport.NewTransport(ctx, proxyCfg.HTTPClient.Transport, baseAuthOpts...)
+	if transportErr != nil {
+		return nil, transportErr
+	}
+	// Preserve Grafana's SDK HTTP client settings (timeout, redirect policy,
+	// underlying transport/TLS/PDC) while layering base credential auth.
+	impHTTPClient := *proxyCfg.HTTPClient
+	impHTTPClient.Transport = authTransport
+
+	impersonateOpts := append([]option.ClientOption{
+		option.WithHTTPClient(&impHTTPClient),
+	}, universeDomainOpts(resolvedUD)...)
 
 	return impersonate.CredentialsTokenSource(ctx, impersonate.CredentialsConfig{
 		TargetPrincipal: impersonateSA,
@@ -325,7 +510,7 @@ func NewClientWithPassThrough(ctx context.Context, headers map[string]string, un
 	}
 	token, found := strings.CutPrefix(headers["Authorization"], "Bearer ")
 	if !found || token == "" {
-		return nil, errors.New("missing or invalid Authorization header")
+		return nil, newValidationError("missing or invalid Authorization header")
 	}
 
 	opts := append([]option.ClientOption{
@@ -499,21 +684,21 @@ func (c *Client) TestConnection(ctx context.Context, projectID string) error {
 	})
 
 	if listCtx.Err() != nil {
-		return errors.New("list entries: timeout")
+		return ErrTimeout
 	}
 
 	entry, err := it.Next()
 	if err == iterator.Done {
-		return errors.New("no entries")
+		return ErrNoEntries
 	}
 	if err == context.DeadlineExceeded {
-		return errors.New("list entries: timeout")
+		return ErrTimeout
 	}
 	if err != nil {
 		return fmt.Errorf("list entries: %w", err)
 	}
 	if entry == nil {
-		return errors.New("no entries")
+		return ErrNoEntries
 	}
 
 	return nil
@@ -556,7 +741,7 @@ func (c *Client) ListLogs(ctx context.Context, q *Query) ([]*loggingpb.LogEntry,
 			break
 		}
 		if err != nil {
-			log.DefaultLogger.Error("error getting page", "error", err)
+			LogSanitizedError("error getting page", err, "failed to list logs")
 			return nil, err
 		}
 

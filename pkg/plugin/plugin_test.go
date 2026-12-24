@@ -23,11 +23,14 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -37,6 +40,7 @@ import (
 	"github.com/GoogleCloudPlatform/cloud-logging-data-source-plugin/pkg/plugin/mocks"
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
 	"github.com/grafana/grafana-plugin-sdk-go/backend/httpclient"
+	"github.com/grafana/grafana-plugin-sdk-go/backend/log"
 	"github.com/grafana/grafana-plugin-sdk-go/backend/proxy"
 	"github.com/grafana/grafana-plugin-sdk-go/data"
 	"github.com/grafana/grafana-plugin-sdk-go/experimental/featuretoggles"
@@ -44,6 +48,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/genproto/googleapis/api/monitoredres"
 	ltype "google.golang.org/genproto/googleapis/logging/type"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -127,7 +133,8 @@ func TestQueryData_GCPError(t *testing.T) {
 	})
 
 	require.NoError(t, err)
-	require.ErrorContains(t, resp.Responses[refID].Error, expectedErr.Error())
+	require.ErrorContains(t, resp.Responses[refID].Error, defaultErrorMessage)
+	require.NotContains(t, resp.Responses[refID].Error.Error(), expectedErr.Error())
 	require.Nil(t, resp.Responses[refID].Frames)
 	client.AssertExpectations(t)
 }
@@ -846,6 +853,7 @@ func TestNewCloudLoggingDatasource_JWTPrivateKey(t *testing.T) {
 			JSONData: []byte(jsonData),
 		})
 		require.ErrorContains(t, err, "read private key")
+		require.NotContains(t, err.Error(), "/nonexistent/key.pem")
 	})
 
 	t.Run("missing key", func(t *testing.T) {
@@ -947,10 +955,13 @@ func TestSanitizeErrorMessage_GRPCContentType(t *testing.T) {
 }
 
 func TestSanitizeErrorMessage_PlainText(t *testing.T) {
-	plainErr := errors.New("rpc error: code = NotFound desc = Requested entity was not found.")
-	result := sanitizeErrorMessage(plainErr)
-	require.Equal(t, "rpc error: code = NotFound desc = Requested entity was not found.", result)
-	require.NotContains(t, result, "Universe Domain")
+	// Non-gRPC errors must not be returned verbatim.
+	plainErr := errors.New("connection refused to 10.0.0.1")
+	require.Equal(t, defaultErrorMessage, sanitizeErrorMessage(plainErr))
+
+	// Genuine gRPC status errors keep only status code and message.
+	grpcErr := fmt.Errorf("query prefix: %w", status.Error(codes.NotFound, "Requested entity was not found."))
+	require.Equal(t, "rpc error: code = NotFound desc = Requested entity was not found.", sanitizeErrorMessage(grpcErr))
 }
 
 func TestCallResource_LogBuckets_MissingProjectId(t *testing.T) {
@@ -1050,8 +1061,9 @@ func TestCallResource_ProjectExists_NotFound(t *testing.T) {
 }
 
 func TestCallResource_ProjectExists_Error(t *testing.T) {
+	rec := installCaptureLogger(t)
 	client := mocks.NewAPI(t)
-	client.On("ProjectExists", mock.Anything, "my-project").Return(false, errors.New("backend unavailable"))
+	client.On("ProjectExists", mock.Anything, "my-project").Return(false, errors.New("backend unavailable RAW_SECRET"))
 	ds := &CloudLoggingDatasource{client: client}
 
 	sender := &responseSender{}
@@ -1062,7 +1074,9 @@ func TestCallResource_ProjectExists_Error(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Equal(t, 502, sender.resp.Status)
-	require.Contains(t, string(sender.resp.Body), "backend unavailable")
+	require.Contains(t, string(sender.resp.Body), defaultErrorMessage)
+	require.NotContains(t, string(sender.resp.Body), "RAW_SECRET")
+	require.NotContains(t, rec.joined(), "RAW_SECRET")
 	client.AssertExpectations(t)
 }
 
@@ -1254,5 +1268,299 @@ func TestNewCloudLoggingDatasource_PDCEnabled(t *testing.T) {
 		defer ds.Dispose()
 		require.True(t, ds.oauthPassThrough)
 		require.NotNil(t, ds.proxyCfg)
+		require.NotNil(t, ds.proxyCfg.HTTPClient)
+		require.NotNil(t, ds.proxyCfg.MetadataHTTPClient)
 	})
+}
+
+type testCaptureLogger struct {
+	mu      sync.Mutex
+	entries []string
+}
+
+func installCaptureLogger(t *testing.T) *testCaptureLogger {
+	t.Helper()
+	orig := log.DefaultLogger
+	rec := &testCaptureLogger{}
+	log.DefaultLogger = rec
+	t.Cleanup(func() { log.DefaultLogger = orig })
+	return rec
+}
+
+func (l *testCaptureLogger) record(level, msg string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.entries = append(l.entries, fmt.Sprintf("%s %s %v", level, msg, args))
+}
+
+func (l *testCaptureLogger) joined() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Join(l.entries, "\n")
+}
+
+func (l *testCaptureLogger) Debug(msg string, args ...any)            { l.record("DEBUG", msg, args...) }
+func (l *testCaptureLogger) Info(msg string, args ...any)             { l.record("INFO", msg, args...) }
+func (l *testCaptureLogger) Warn(msg string, args ...any)             { l.record("WARN", msg, args...) }
+func (l *testCaptureLogger) Error(msg string, args ...any)            { l.record("ERROR", msg, args...) }
+func (l *testCaptureLogger) With(_ ...any) log.Logger                 { return l }
+func (l *testCaptureLogger) Level() log.Level                         { return log.Debug }
+func (l *testCaptureLogger) FromContext(_ context.Context) log.Logger { return l }
+
+func stubGCEDefaultProject(t *testing.T, fn func(context.Context, *http.Client, *http.Client) (string, error)) {
+	t.Helper()
+	orig := gceDefaultProject
+	gceDefaultProject = fn
+	t.Cleanup(func() { gceDefaultProject = orig })
+}
+
+func baseTransport(t *testing.T, c *http.Client) *http.Transport {
+	t.Helper()
+	it, ok := c.Transport.(*idleClosingTransport)
+	require.True(t, ok, "credential client transport should expose its base *http.Transport")
+	require.NotNil(t, it.base)
+	return it.base
+}
+
+func TestBuildProxyConfig_MetadataClientBypassesProxyAndPDC(t *testing.T) {
+	grafanaCfg := backend.NewGrafanaCfg(map[string]string{
+		proxy.PluginSecureSocksProxyEnabled:       "true",
+		proxy.PluginSecureSocksProxyProxyAddress:  "127.0.0.1:1",
+		proxy.PluginSecureSocksProxyAllowInsecure: "true",
+	})
+	ctx := backend.WithGrafanaConfig(context.Background(), grafanaCfg)
+	settings := backend.DataSourceInstanceSettings{
+		Type:     "googlecloud-logging-datasource",
+		Name:     "test-logging",
+		JSONData: json.RawMessage(`{"authenticationType":"gce","enableSecureSocksProxy":true,"timeout":20}`),
+	}
+
+	cfg, err := buildProxyConfig(ctx, settings)
+	require.NoError(t, err)
+	require.NotNil(t, cfg.MetadataHTTPClient)
+	require.Equal(t, 20*time.Second, cfg.HTTPClient.Timeout)
+	require.Equal(t, metadataRequestTimeout, cfg.MetadataHTTPClient.Timeout)
+	require.Nil(t, baseTransport(t, cfg.MetadataHTTPClient).Proxy, "metadata client must not use HTTP_PROXY")
+	require.NotNil(t, baseTransport(t, cfg.HTTPClient).Proxy, "control: auth client honors proxy env vars")
+
+	// With PDC pointing at an unreachable port, the metadata client still
+	// connects directly while the auth client fails through the SOCKS5 proxy.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	resp, err := cfg.MetadataHTTPClient.Get(srv.URL)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+
+	_, err = cfg.HTTPClient.Get(srv.URL)
+	require.Error(t, err, "auth client should attempt to dial through PDC when enabled")
+
+	shortCfg, err := buildProxyConfig(context.Background(), backend.DataSourceInstanceSettings{
+		JSONData: json.RawMessage(`{"timeout":1}`),
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1*time.Second, shortCfg.MetadataHTTPClient.Timeout)
+}
+
+func TestCredentialHTTPClients_SkipContextualMiddleware(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	var captured atomic.Int32
+	ctx := httpclient.WithContextualMiddleware(context.Background(), httpclient.NamedMiddlewareFunc("capture", func(_ httpclient.Options, next http.RoundTripper) http.RoundTripper {
+		return httpclient.RoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			captured.Add(1)
+			return next.RoundTrip(r)
+		})
+	}))
+	get := func(c *http.Client) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+		require.NoError(t, err)
+		resp, err := c.Do(req)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+	}
+
+	defaultClient, err := httpclient.New()
+	require.NoError(t, err)
+	get(defaultClient)
+	require.Equal(t, int32(1), captured.Load())
+
+	proxyCfg, err := buildProxyConfig(context.Background(), backend.DataSourceInstanceSettings{})
+	require.NoError(t, err)
+	get(proxyCfg.HTTPClient)
+	get(proxyCfg.MetadataHTTPClient)
+	require.Equal(t, int32(1), captured.Load(), "credential clients must not run contextual middlewares such as HAR capture")
+}
+
+func TestDispose_ClosesIdleCredentialConnections(t *testing.T) {
+	var closed atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateClosed {
+			closed.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	proxyCfg, err := buildProxyConfig(context.Background(), backend.DataSourceInstanceSettings{})
+	require.NoError(t, err)
+	for _, c := range []*http.Client{proxyCfg.HTTPClient, proxyCfg.MetadataHTTPClient} {
+		resp, err := c.Get(srv.URL)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+	}
+
+	ds := &CloudLoggingDatasource{proxyCfg: proxyCfg}
+	ds.Dispose()
+	require.Eventually(t, func() bool { return closed.Load() == 2 }, 5*time.Second, 10*time.Millisecond)
+}
+
+func TestCallResource_SanitizesErrorsAndLogs(t *testing.T) {
+	impErr := status.Error(codes.Unauthenticated, `transport: per-RPC creds failed due to error: impersonate: status code 403: {"error":"RAW_IAM_SECRET"}`)
+	authErr := errors.New(`auth: "invalid_grant" "RAW_OAUTH_SECRET"`)
+
+	t.Run("gceDefaultProject forwards SDK clients and sanitizes unwrapped auth error", func(t *testing.T) {
+		rec := installCaptureLogger(t)
+		wantAuth := &http.Client{Timeout: 3 * time.Second}
+		wantMeta := &http.Client{Timeout: 2 * time.Second}
+		stubGCEDefaultProject(t, func(_ context.Context, auth, meta *http.Client) (string, error) {
+			require.Same(t, wantAuth, auth)
+			require.Same(t, wantMeta, meta)
+			return "", authErr
+		})
+		ds := &CloudLoggingDatasource{proxyCfg: &cloudlogging.ProxyConfig{HTTPClient: wantAuth, MetadataHTTPClient: wantMeta}}
+		sender := &responseSender{}
+		err := ds.CallResource(context.Background(), &backend.CallResourceRequest{Path: "gceDefaultProject", URL: "gceDefaultProject"}, sender)
+		require.NoError(t, err)
+		require.Equal(t, 502, sender.resp.Status)
+		require.Contains(t, string(sender.resp.Body), healthAuthErrorMessage+" (invalid_grant)")
+		require.NotContains(t, string(sender.resp.Body), "RAW_OAUTH_SECRET")
+		require.NotContains(t, rec.joined(), "RAW_OAUTH_SECRET")
+	})
+
+	for _, tc := range []struct {
+		name  string
+		path  string
+		url   string
+		setup func(*mocks.API)
+	}{
+		{name: "projects", path: "projects", url: "projects", setup: func(m *mocks.API) { m.On("ListProjects", mock.Anything, "").Return(nil, impErr) }},
+		{name: "logBuckets", path: "logBuckets", url: "logBuckets?ProjectId=p", setup: func(m *mocks.API) { m.On("ListProjectBuckets", mock.Anything, "p").Return(nil, impErr) }},
+		{name: "logViews", path: "logViews", url: "logViews?ProjectId=p&BucketId=b", setup: func(m *mocks.API) { m.On("ListProjectBucketViews", mock.Anything, "p", "b").Return(nil, impErr) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := installCaptureLogger(t)
+			client := mocks.NewAPI(t)
+			tc.setup(client)
+			ds := &CloudLoggingDatasource{client: client}
+			sender := &responseSender{}
+			err := ds.CallResource(context.Background(), &backend.CallResourceRequest{Path: tc.path, URL: tc.url}, sender)
+			require.NoError(t, err)
+			require.Equal(t, 502, sender.resp.Status)
+			require.Contains(t, string(sender.resp.Body), "service account impersonation failed (HTTP 403)")
+			require.NotContains(t, string(sender.resp.Body), "RAW_IAM_SECRET")
+			require.Contains(t, rec.joined(), "code Unauthenticated")
+			require.NotContains(t, rec.joined(), "RAW_IAM_SECRET")
+		})
+	}
+}
+
+func TestCheckHealth_SanitizesErrorsAndLogs(t *testing.T) {
+	newReq := func(jsonData string) *backend.CheckHealthRequest {
+		return &backend.CheckHealthRequest{
+			PluginContext: backend.PluginContext{
+				DataSourceInstanceSettings: &backend.DataSourceInstanceSettings{JSONData: []byte(jsonData)},
+			},
+		}
+	}
+
+	t.Run("missing oauth header", func(t *testing.T) {
+		rec := installCaptureLogger(t)
+		ds := &CloudLoggingDatasource{oauthPassThrough: true}
+		res, err := ds.CheckHealth(context.Background(), newReq(`{"authenticationType":"oauthPassthrough"}`))
+		require.NoError(t, err)
+		require.Equal(t, backend.HealthStatusError, res.Status)
+		require.Equal(t, healthAuthErrorMessage, res.Message)
+		require.Contains(t, rec.joined(), "missing or invalid Authorization header")
+	})
+
+	t.Run("invalid JSON", func(t *testing.T) {
+		ds := &CloudLoggingDatasource{}
+		res, err := ds.CheckHealth(context.Background(), newReq(`{bad`))
+		require.NoError(t, err)
+		require.Equal(t, backend.HealthStatusError, res.Status)
+		require.Equal(t, "failed to parse configuration", res.Message)
+	})
+
+	t.Run("GCE default project lookup error", func(t *testing.T) {
+		rec := installCaptureLogger(t)
+		stubGCEDefaultProject(t, func(context.Context, *http.Client, *http.Client) (string, error) {
+			return "", errors.New("credentials: could not find default credentials: RAW_SECRET")
+		})
+		ds := &CloudLoggingDatasource{}
+		res, err := ds.CheckHealth(context.Background(), newReq(`{"authenticationType":"gce"}`))
+		require.NoError(t, err)
+		require.Equal(t, backend.HealthStatusError, res.Status)
+		require.Equal(t, gceDefaultProjectErrorMessage, res.Message)
+		require.Contains(t, rec.joined(), cloudlogging.ADCNotFoundMessage)
+		require.NotContains(t, rec.joined(), "RAW_SECRET")
+	})
+
+	t.Run("no entries and timeout preserve messages", func(t *testing.T) {
+		for _, tc := range []struct {
+			err  error
+			want string
+		}{
+			{err: cloudlogging.ErrNoEntries, want: "failed to run test query: no entries"},
+			{err: cloudlogging.ErrTimeout, want: "failed to run test query: list entries: timeout"},
+		} {
+			client := mocks.NewAPI(t)
+			client.On("TestConnection", mock.Anything, "p").Return(tc.err)
+			ds := &CloudLoggingDatasource{client: client}
+			res, err := ds.CheckHealth(context.Background(), newReq(`{"authenticationType":"accessToken","defaultProject":"p"}`))
+			require.NoError(t, err)
+			require.Equal(t, backend.HealthStatusError, res.Status)
+			require.Equal(t, tc.want, res.Message)
+		}
+	})
+
+	t.Run("impersonation 403 error is sanitized in response and log", func(t *testing.T) {
+		rec := installCaptureLogger(t)
+		client := mocks.NewAPI(t)
+		client.On("TestConnection", mock.Anything, "p").Return(fmt.Errorf("list entries: %w",
+			status.Error(codes.Unauthenticated, `transport: per-RPC creds failed due to error: impersonate: status code 403: {"error":"RAW_HEALTH_BODY"}`)))
+		ds := &CloudLoggingDatasource{client: client}
+		res, err := ds.CheckHealth(context.Background(), newReq(`{"authenticationType":"accessToken","defaultProject":"p"}`))
+		require.NoError(t, err)
+		require.Equal(t, backend.HealthStatusError, res.Status)
+		require.Contains(t, res.Message, "service account impersonation failed (HTTP 403)")
+		require.NotContains(t, res.Message, "RAW_HEALTH_BODY")
+		require.Contains(t, rec.joined(), "code Unauthenticated")
+		require.NotContains(t, rec.joined(), "RAW_HEALTH_BODY")
+	})
+
+	t.Run("genuine gRPC error keeps code and message", func(t *testing.T) {
+		client := mocks.NewAPI(t)
+		client.On("TestConnection", mock.Anything, "p").Return(fmt.Errorf("list entries: %w",
+			status.Error(codes.PermissionDenied, "caller lacks logging.logEntries.list")))
+		ds := &CloudLoggingDatasource{client: client}
+		res, err := ds.CheckHealth(context.Background(), newReq(`{"authenticationType":"accessToken","defaultProject":"p"}`))
+		require.NoError(t, err)
+		require.Equal(t, "failed to run test query: rpc error: code = PermissionDenied desc = caller lacks logging.logEntries.list", res.Message)
+	})
+}
+
+func TestNewCloudLoggingDatasource_MissingImpersonationTarget(t *testing.T) {
+	_, err := NewCloudLoggingDatasource(context.Background(), backend.DataSourceInstanceSettings{
+		JSONData:                json.RawMessage(`{"authenticationType":"jwt","clientEmail":"sa@p.iam.gserviceaccount.com","usingImpersonation":true}`),
+		DecryptedSecureJSONData: map[string]string{"privateKey": testPrivateKeyPEM(t)},
+	})
+	require.ErrorContains(t, err, "target service account must be provided")
 }
