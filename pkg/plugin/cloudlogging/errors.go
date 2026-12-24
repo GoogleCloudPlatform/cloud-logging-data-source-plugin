@@ -15,12 +15,14 @@
 package cloudlogging
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"regexp"
 	"strings"
 
 	"github.com/grafana/grafana-plugin-sdk-go/backend/log"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
@@ -41,6 +43,10 @@ const (
 	// ADCNotFoundMessage is returned when no Application Default Credentials exist
 	// on the Grafana server.
 	ADCNotFoundMessage = "no Application Default Credentials were found on the Grafana server"
+	// TimeoutErrorMessage is returned when a request runs past its deadline.
+	TimeoutErrorMessage = "the request timed out"
+	// CanceledErrorMessage is returned when the caller canceled the request.
+	CanceledErrorMessage = "the request was canceled"
 
 	impersonationDeniedFormat = AuthErrorMessage + ": service account impersonation failed (HTTP %s); " +
 		"check that the IAM Service Account Credentials API is enabled, the target service account exists, " +
@@ -184,6 +190,9 @@ func credentialErrorMessage(text string) (string, bool) {
 //     most an allowlisted OAuth2 error code or an HTTP status code.
 //   - Other genuine gRPC status errors are reduced to their status code and
 //     message (dropping outer wrapper text and status details).
+//   - Context deadline and cancellation errors map to fixed messages. The client
+//     libraries retry DeadlineExceeded until the context is done and then return
+//     the bare context error, so this is how a slow query surfaces.
 //   - Transport errors and all other non-gRPC errors map to fallback.
 func SanitizeError(err error, fallback string) string {
 	if err == nil {
@@ -202,6 +211,12 @@ func SanitizeError(err error, fallback string) string {
 		if msg, ok := credentialErrorMessage(text); ok {
 			return msg
 		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return TimeoutErrorMessage
+		}
+		if errors.Is(err, context.Canceled) {
+			return CanceledErrorMessage
+		}
 		return fallback
 	}
 	st := se.GRPCStatus()
@@ -212,8 +227,13 @@ func SanitizeError(err error, fallback string) string {
 	if htmlLikePattern.MatchString(desc) {
 		return HTMLErrorMessage
 	}
-	if msg, ok := credentialErrorMessage(desc); ok {
-		return msg
+	// InvalidArgument always comes from the API: grpc-go never reports a
+	// client-side credential failure with it. Its message can quote the user's
+	// own query, so do not match it against credential error text.
+	if st.Code() != codes.InvalidArgument {
+		if msg, ok := credentialErrorMessage(desc); ok {
+			return msg
+		}
 	}
 	if isTransportErrorText(desc) {
 		return fallback

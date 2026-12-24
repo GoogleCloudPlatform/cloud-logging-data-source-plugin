@@ -1487,7 +1487,7 @@ func TestCheckHealth_SanitizesErrorsAndLogs(t *testing.T) {
 		res, err := ds.CheckHealth(context.Background(), newReq(`{"authenticationType":"oauthPassthrough"}`))
 		require.NoError(t, err)
 		require.Equal(t, backend.HealthStatusError, res.Status)
-		require.Equal(t, healthAuthErrorMessage, res.Message)
+		require.Equal(t, "missing or invalid Authorization header", res.Message)
 		require.Contains(t, rec.joined(), "missing or invalid Authorization header")
 	})
 
@@ -1563,4 +1563,116 @@ func TestNewCloudLoggingDatasource_MissingImpersonationTarget(t *testing.T) {
 		DecryptedSecureJSONData: map[string]string{"privateKey": testPrivateKeyPEM(t)},
 	})
 	require.ErrorContains(t, err, "target service account must be provided")
+}
+
+func TestQueryData_TimeoutIsNotReportedAsCredentialsProblem(t *testing.T) {
+	client := mocks.NewAPI(t)
+	client.On("ListLogs", mock.Anything, mock.Anything).Return(nil, context.DeadlineExceeded)
+	ds := &CloudLoggingDatasource{client: client}
+
+	resp, err := ds.QueryData(context.Background(), &backend.QueryDataRequest{
+		Queries: []backend.DataQuery{{RefID: "A", JSON: []byte(`{"projectId":"p","queryText":"severity=ERROR"}`)}},
+	})
+	require.NoError(t, err)
+	require.EqualError(t, resp.Responses["A"].Error, "query: the request timed out; try a shorter time range or a more specific filter")
+}
+
+func TestNewCloudLoggingDatasource_SetupErrorCauses(t *testing.T) {
+	keyPEM := testPrivateKeyPEM(t)
+	pastedKey, err := json.Marshal(map[string]string{"authenticationType": "jwt", "privateKeyPath": keyPEM})
+	require.NoError(t, err)
+	notJSON := filepath.Join(t.TempDir(), "adc.json")
+	require.NoError(t, os.WriteFile(notJSON, []byte("not json"), 0o600))
+	proxyCfg := backend.NewGrafanaCfg(map[string]string{
+		proxy.PluginSecureSocksProxyEnabled:      "true",
+		proxy.PluginSecureSocksProxyProxyAddress: "127.0.0.1:1",
+		proxy.PluginSecureSocksProxyRootCAs:      "/nonexistent/ca.pem",
+	})
+
+	tests := []struct {
+		name     string
+		ctx      context.Context
+		jsonData string
+		adc      string
+		wantErr  string
+		wantLog  string // "" means nothing is logged
+	}{
+		{
+			name:     "wrong type in the settings names the field",
+			jsonData: `{"authenticationType":"jwt","usingImpersonation":"true"}`,
+			wantErr:  "unmarshal: json: cannot unmarshal string into Go struct field config.usingImpersonation of type bool",
+		},
+		{
+			name:     "missing privateKeyPath file",
+			jsonData: `{"authenticationType":"jwt","privateKeyPath":"/nonexistent/key.pem"}`,
+			wantErr:  "read private key: " + privateKeyReadErrorMessage,
+			wantLog:  "step read private key error cannot read the configured file: no such file or directory",
+		},
+		{
+			name:     "key pasted into privateKeyPath",
+			jsonData: string(pastedKey),
+			wantErr:  "read private key: " + privateKeyReadErrorMessage,
+			wantLog:  "step read private key error cannot read the configured file: ",
+		},
+		{
+			name:     "missing credentials file",
+			jsonData: `{"authenticationType":"gce"}`,
+			adc:      "/nonexistent/adc.json",
+			wantErr:  "create client: " + clientInitErrorMessage,
+			wantLog:  "step create client error cannot read the configured file: no such file or directory",
+		},
+		{
+			name:     "key JSON pasted into GOOGLE_APPLICATION_CREDENTIALS",
+			jsonData: `{"authenticationType":"gce"}`,
+			adc:      `{"type":"service_account","private_key":"` + strings.ReplaceAll(keyPEM, "\n", `\n`) + `"}`,
+			wantErr:  "create client: " + clientInitErrorMessage,
+			wantLog:  "step create client error cannot read the configured file: ",
+		},
+		{
+			name:     "credentials file is not JSON",
+			jsonData: `{"authenticationType":"gce"}`,
+			adc:      notJSON,
+			wantErr:  "create client: " + clientInitErrorMessage,
+			wantLog:  "step create client error invalid character",
+		},
+		{
+			name:     "missing Secure SOCKS Proxy certificate",
+			ctx:      backend.WithGrafanaConfig(context.Background(), proxyCfg),
+			jsonData: `{"authenticationType":"gce","enableSecureSocksProxy":true}`,
+			wantErr:  "configure proxy: " + httpSettingsErrorMessage,
+			wantLog:  "step configure proxy error cannot read the configured file: no such file or directory",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := installCaptureLogger(t)
+			t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", tt.adc)
+			ctx := tt.ctx
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			_, err := NewCloudLoggingDatasource(ctx, backend.DataSourceInstanceSettings{JSONData: json.RawMessage(tt.jsonData)})
+			require.EqualError(t, err, tt.wantErr)
+			if tt.wantLog == "" {
+				require.NotContains(t, rec.joined(), "ERROR")
+			} else {
+				require.Contains(t, rec.joined(), "ERROR failed to set up the data source [")
+				require.Contains(t, rec.joined(), tt.wantLog)
+			}
+			// Neither the path nor a key pasted in its place may be reported.
+			for _, secret := range []string{"PRIVATE KEY", keyPEM[60:100], "/nonexistent"} {
+				require.NotContains(t, err.Error()+rec.joined(), secret)
+			}
+		})
+	}
+
+	t.Run("invalid inline key keeps its own message and is not logged", func(t *testing.T) {
+		rec := installCaptureLogger(t)
+		_, err := NewCloudLoggingDatasource(context.Background(), backend.DataSourceInstanceSettings{
+			JSONData:                json.RawMessage(`{"authenticationType":"jwt","clientEmail":"sa@p.iam.gserviceaccount.com"}`),
+			DecryptedSecureJSONData: map[string]string{"privateKey": "-----BEGIN PRIVATE KEY-----\nbm90LWEta2V5\n-----END PRIVATE KEY-----\n"},
+		})
+		require.EqualError(t, err, "create client: "+cloudlogging.InvalidPrivateKeyMessage)
+		require.NotContains(t, rec.joined(), "ERROR")
+	})
 }

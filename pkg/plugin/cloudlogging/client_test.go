@@ -759,3 +759,49 @@ func TestListLogs_LogsSanitizedError(t *testing.T) {
 	require.Contains(t, logged, "code Unauthenticated")
 	require.NotContains(t, logged, "SUPER_SECRET_OAUTH_BODY")
 }
+
+func TestListLogs_SlowQueryIsATimeout(t *testing.T) {
+	client := newTestClient(t, &fakeLoggingServer{
+		listEntries: func(ctx context.Context, _ *loggingpb.ListLogEntriesRequest) (*loggingpb.ListLogEntriesResponse, error) {
+			<-ctx.Done()
+			return nil, status.FromContextError(ctx.Err()).Err()
+		},
+	}, nil)
+
+	// newTestClient turns off the library's default retries, but they are what
+	// make a slow query end in a bare context error, so use a default client.
+	defaultClient, err := logging.NewClient(context.Background(), option.WithGRPCConn(client.lClient.Connection()))
+	require.NoError(t, err)
+	client.lClient = defaultClient
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_, err = client.ListLogs(ctx, &Query{ProjectID: "my-project", Limit: 10})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Empty(t, GRPCCode(err), "the client library reports a slow query without a gRPC status")
+	require.Equal(t, TimeoutErrorMessage, SanitizeError(err, "fallback"))
+}
+
+func TestProxyAuthCreds_GCEUsesMetadataHTTPClient(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Metadata-Flavor", "Google")
+		_, _ = w.Write([]byte(`{"access_token":"meta-tok","token_type":"Bearer","expires_in":3600}`))
+	}))
+	defer srv.Close()
+	// No credentials file, so DetectDefault resolves to the fake metadata server.
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GCE_METADATA_HOST", srv.Listener.Addr().String())
+
+	var metaCalls atomic.Int32
+	metaClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		metaCalls.Add(1)
+		return http.DefaultTransport.RoundTrip(r)
+	})}
+	creds, err := proxyAuthCreds(nil, "", &http.Client{Transport: &failingRoundTripper{}}, metaClient, defaultAuthScopes, true)
+	require.NoError(t, err)
+	tok, err := creds.Token(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "meta-tok", tok.Value)
+	require.Equal(t, int32(1), metaCalls.Load(), "GCE token requests must use the SDK metadata client")
+}

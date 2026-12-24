@@ -15,6 +15,7 @@
 package cloudlogging
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -142,6 +143,21 @@ func TestSanitizeError_CredentialErrors(t *testing.T) {
 			name: "non-credential HTML error",
 			err:  errors.New(`<html><body>SENTINEL</body></html>`),
 			want: HTMLErrorMessage,
+		},
+		{
+			name: "deadline exceeded",
+			err:  context.DeadlineExceeded,
+			want: TimeoutErrorMessage,
+		},
+		{
+			name: "canceled",
+			err:  fmt.Errorf("list entries: %w", context.Canceled),
+			want: CanceledErrorMessage,
+		},
+		{
+			name: "API error quoting the user's query is not a credential error",
+			err:  status.Error(codes.InvalidArgument, `Unparseable filter: syntax error at line 1, column 20, token '"oauth2: cannot fetch token"'`),
+			want: `rpc error: code = InvalidArgument desc = Unparseable filter: syntax error at line 1, column 20, token '"oauth2: cannot fetch token"'`,
 		},
 		{
 			name: "non-credential plain error",

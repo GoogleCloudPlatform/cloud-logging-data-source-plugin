@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
@@ -128,7 +129,7 @@ type serviceAccountJSON struct {
 func NewCloudLoggingDatasource(ctx context.Context, settings backend.DataSourceInstanceSettings) (instancemgmt.Instance, error) {
 	var conf config
 	if err := json.Unmarshal(settings.JSONData, &conf); err != nil {
-		return nil, fmt.Errorf("unmarshal: %s", sanitizeErrorMessage(err))
+		return nil, fmt.Errorf("unmarshal: %w", err)
 	}
 
 	if conf.AuthType == "" {
@@ -148,7 +149,7 @@ func NewCloudLoggingDatasource(ctx context.Context, settings backend.DataSourceI
 	// escapes intact, which the credentials parser rejects (#76, #202).
 	privateKey, err := utils.GetPrivateKey(&settings)
 	if err != nil {
-		return nil, fmt.Errorf("read private key: %s", cloudlogging.SanitizeError(err, privateKeyReadErrorMessage))
+		return nil, setupError("read private key", err, privateKeyReadErrorMessage)
 	}
 
 	// Only auto-switch to accessToken if the auth type is jwt (the default) and
@@ -163,7 +164,7 @@ func NewCloudLoggingDatasource(ctx context.Context, settings backend.DataSourceI
 
 	proxyCfg, err := buildProxyConfig(ctx, settings)
 	if err != nil {
-		return nil, fmt.Errorf("configure proxy: %s", cloudlogging.SanitizeError(err, httpSettingsErrorMessage))
+		return nil, setupError("configure proxy", err, httpSettingsErrorMessage)
 	}
 
 	oauthPassThrough := false
@@ -179,7 +180,7 @@ func NewCloudLoggingDatasource(ctx context.Context, settings backend.DataSourceI
 
 		serviceAccount, err := conf.toServiceAccountJSON(privateKey)
 		if err != nil {
-			return nil, fmt.Errorf("create credentials: %s", cloudlogging.SanitizeError(err, clientInitErrorMessage))
+			return nil, setupError("create credentials", err, clientInitErrorMessage)
 		}
 
 		if conf.UsingImpersonation {
@@ -206,7 +207,7 @@ func NewCloudLoggingDatasource(ctx context.Context, settings backend.DataSourceI
 	}
 
 	if client_err != nil {
-		return nil, fmt.Errorf("create client: %s", cloudlogging.SanitizeError(client_err, clientInitErrorMessage))
+		return nil, setupError("create client", client_err, clientInitErrorMessage)
 	}
 
 	// Avoid boxing a typed-nil *cloudlogging.Client into the cloudlogging.API
@@ -223,6 +224,31 @@ func NewCloudLoggingDatasource(ctx context.Context, settings backend.DataSourceI
 		universeDomain:   conf.UniverseDomain,
 		proxyCfg:         proxyCfg,
 	}, nil
+}
+
+// setupError returns a datasource creation error that carries only a sanitized
+// message. Creating a datasource sends nothing to Google, so when that message
+// is a generic one, the cause is a local settings or file error (for example a
+// missing credentials file or bad proxy settings). It is logged here because
+// nothing else would report it. Private key parsing errors have their own
+// message and are never logged as is.
+func setupError(step string, err error, fallback string) error {
+	msg := cloudlogging.SanitizeError(err, fallback)
+	if msg == fallback || msg == cloudlogging.AuthErrorMessage {
+		log.DefaultLogger.Error("failed to set up the data source", "step", step, "error", localErrorCause(err))
+	}
+	return fmt.Errorf("%s: %s", step, msg)
+}
+
+// localErrorCause returns the text of a datasource creation error for the server
+// log. File errors quote the configured path, which is the secret itself when a
+// key was pasted where its path belongs, so only the system's reason is kept.
+func localErrorCause(err error) string {
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) {
+		return "cannot read the configured file: " + pathErr.Err.Error()
+	}
+	return err.Error()
 }
 
 // contextWithoutProxyConfig returns ctx with the server-level Secure SOCKS
@@ -722,7 +748,7 @@ func (d *CloudLoggingDatasource) query(ctx context.Context, pCtx backend.PluginC
 
 	logs, err := client.ListLogs(ctx, &clientRequest)
 	if err != nil {
-		response.Error = fmt.Errorf("query: %s", sanitizeErrorMessage(err))
+		response.Error = fmt.Errorf("query: %s", sanitizeQueryError(err))
 		return response
 	}
 
@@ -809,8 +835,7 @@ func (d *CloudLoggingDatasource) CheckHealth(ctx context.Context, req *backend.C
 	if d.oauthPassThrough {
 		oauthClient, err := d.CreateOauthClient(ctx, req.Headers)
 		if err != nil {
-			cloudlogging.LogSanitizedError("failed to create OAuth client", err, defaultErrorMessage)
-			return healthError(healthAuthErrorMessage), nil
+			return healthError(cloudlogging.LogSanitizedError("failed to create OAuth client", err, healthAuthErrorMessage)), nil
 		}
 		client = oauthClient
 		defer client.Close()
@@ -821,6 +846,7 @@ func (d *CloudLoggingDatasource) CheckHealth(ctx context.Context, req *backend.C
 
 	var conf config
 	if err := json.Unmarshal(settings.JSONData, &conf); err != nil {
+		log.DefaultLogger.Error("failed to parse configuration", "error", err)
 		return healthError("failed to parse configuration"), nil
 	}
 
@@ -885,6 +911,16 @@ func sanitizeHealthError(err error) string {
 // logged or returned in resource and query responses.
 func sanitizeErrorMessage(err error) string {
 	return cloudlogging.SanitizeError(err, defaultErrorMessage)
+}
+
+// sanitizeQueryError is sanitizeErrorMessage plus advice for log queries that
+// timed out.
+func sanitizeQueryError(err error) string {
+	msg := sanitizeErrorMessage(err)
+	if msg == cloudlogging.TimeoutErrorMessage {
+		msg += "; try a shorter time range or a more specific filter"
+	}
+	return msg
 }
 
 func wrapOAuthClientError(err error) error {
