@@ -20,10 +20,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strings"
 	"time"
 
@@ -55,7 +55,13 @@ const (
 	accessTokenAuthentication      = "accessToken"
 	accessTokenKey                 = "accessToken"
 	oauthpassthroughAuthentication = "oauthPassthrough"
+	metadataDialTimeout            = 2 * time.Second
+	metadataRequestTimeout         = 5 * time.Second
 )
+
+// gceDefaultProject resolves the default project from Application Default
+// Credentials (on GCE, the metadata server). It is a variable so tests can stub it.
+var gceDefaultProject = cloudlogging.DefaultProject
 
 // config is the fields parsed from the front end
 type config struct {
@@ -123,7 +129,7 @@ type serviceAccountJSON struct {
 func NewCloudLoggingDatasource(ctx context.Context, settings backend.DataSourceInstanceSettings) (instancemgmt.Instance, error) {
 	var conf config
 	if err := json.Unmarshal(settings.JSONData, &conf); err != nil {
-		return nil, fmt.Errorf("unmarshal: %s", sanitizeErrorMessage(err))
+		return nil, fmt.Errorf("unmarshal: %w", err)
 	}
 
 	if conf.AuthType == "" {
@@ -143,7 +149,7 @@ func NewCloudLoggingDatasource(ctx context.Context, settings backend.DataSourceI
 	// escapes intact, which the credentials parser rejects (#76, #202).
 	privateKey, err := utils.GetPrivateKey(&settings)
 	if err != nil {
-		return nil, fmt.Errorf("read private key: %s", sanitizeErrorMessage(err))
+		return nil, setupError("read private key", err, privateKeyReadErrorMessage)
 	}
 
 	// Only auto-switch to accessToken if the auth type is jwt (the default) and
@@ -158,7 +164,7 @@ func NewCloudLoggingDatasource(ctx context.Context, settings backend.DataSourceI
 
 	proxyCfg, err := buildProxyConfig(ctx, settings)
 	if err != nil {
-		return nil, fmt.Errorf("configure proxy: %s", sanitizeErrorMessage(err))
+		return nil, setupError("configure proxy", err, httpSettingsErrorMessage)
 	}
 
 	oauthPassThrough := false
@@ -174,7 +180,7 @@ func NewCloudLoggingDatasource(ctx context.Context, settings backend.DataSourceI
 
 		serviceAccount, err := conf.toServiceAccountJSON(privateKey)
 		if err != nil {
-			return nil, fmt.Errorf("create credentials: %s", sanitizeErrorMessage(err))
+			return nil, setupError("create credentials", err, clientInitErrorMessage)
 		}
 
 		if conf.UsingImpersonation {
@@ -201,11 +207,7 @@ func NewCloudLoggingDatasource(ctx context.Context, settings backend.DataSourceI
 	}
 
 	if client_err != nil {
-		msg := sanitizeErrorMessage(client_err)
-		if conf.AuthType == jwtAuthentication && strings.Contains(msg, "parse key") {
-			msg += " (the privateKey must be the complete PEM block from the service account JSON file, including its line breaks)"
-		}
-		return nil, fmt.Errorf("create client: %s", msg)
+		return nil, setupError("create client", client_err, clientInitErrorMessage)
 	}
 
 	// Avoid boxing a typed-nil *cloudlogging.Client into the cloudlogging.API
@@ -222,6 +224,31 @@ func NewCloudLoggingDatasource(ctx context.Context, settings backend.DataSourceI
 		universeDomain:   conf.UniverseDomain,
 		proxyCfg:         proxyCfg,
 	}, nil
+}
+
+// setupError returns a datasource creation error that carries only a sanitized
+// message. Creating a datasource sends nothing to Google, so when that message
+// is a generic one, the cause is a local settings or file error (for example a
+// missing credentials file or bad proxy settings). It is logged here because
+// nothing else would report it. Private key parsing errors have their own
+// message and are never logged as is.
+func setupError(step string, err error, fallback string) error {
+	msg := cloudlogging.SanitizeError(err, fallback)
+	if msg == fallback || msg == cloudlogging.AuthErrorMessage {
+		log.DefaultLogger.Error("failed to set up the data source", "step", step, "error", localErrorCause(err))
+	}
+	return fmt.Errorf("%s: %s", step, msg)
+}
+
+// localErrorCause returns the text of a datasource creation error for the server
+// log. File errors quote the configured path, which is the secret itself when a
+// key was pasted where its path belongs, so only the system's reason is kept.
+func localErrorCause(err error) string {
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) {
+		return "cannot read the configured file: " + pathErr.Err.Error()
+	}
+	return err.Error()
 }
 
 // contextWithoutProxyConfig returns ctx with the server-level Secure SOCKS
@@ -245,6 +272,80 @@ func contextWithoutProxyConfig(ctx context.Context) context.Context {
 		copied[k] = v
 	}
 	return backend.WithGrafanaConfig(ctx, backend.NewGrafanaCfg(copied))
+}
+
+// credentialClientMiddlewares returns the SDK default middlewares without
+// ContextualMiddleware (and without BasicAuth, CustomHeaders, or
+// ResponseLimit; auth/headers are intentionally excluded, and Google's
+// auth/oauth2/impersonate libraries already bound response reads). Middlewares
+// attached to a request context, such as the SDK's HAR capture for Grafana
+// diagnostics bundles, record request and response bodies, and credential
+// traffic must never reach them: token responses carry access tokens, and user
+// credential refresh requests carry the refresh token and client secret.
+func credentialClientMiddlewares() []httpclient.Middleware {
+	return []httpclient.Middleware{
+		httpclient.TracingMiddleware(nil),
+		httpclient.DataSourceMetricsMiddleware(),
+		httpclient.UserAgentMiddleware(),
+		httpclient.ErrorSourceMiddleware(),
+	}
+}
+
+// idleClosingTransport lets http.Client.CloseIdleConnections reach the SDK
+// client's underlying *http.Transport: the SDK middleware chain (a
+// RoundTripperFunc) does not implement CloseIdleConnections itself.
+type idleClosingTransport struct {
+	http.RoundTripper
+	base *http.Transport
+}
+
+func (t *idleClosingTransport) CloseIdleConnections() {
+	t.base.CloseIdleConnections()
+}
+
+// newCredentialHTTPClient builds a Grafana SDK HTTP client for credential and
+// metadata traffic with credentialClientMiddlewares.
+func newCredentialHTTPClient(opts httpclient.Options) (*http.Client, error) {
+	opts.Middlewares = credentialClientMiddlewares()
+	var base *http.Transport
+	configure := opts.ConfigureTransport
+	opts.ConfigureTransport = func(o httpclient.Options, transport *http.Transport) {
+		if configure != nil {
+			configure(o, transport)
+		}
+		base = transport
+	}
+	client, err := httpclient.New(opts)
+	if err != nil {
+		return nil, err
+	}
+	if base != nil {
+		client.Transport = &idleClosingTransport{RoundTripper: client.Transport, base: base}
+	}
+	return client, nil
+}
+
+// buildMetadataHTTPClient builds the Grafana SDK HTTP client used for
+// link-local GCE metadata server lookups (169.254.169.254). Timeouts are capped
+// to fail fast on non-GCE hosts, and both PDC (ProxyOptions) and HTTP_PROXY are
+// disabled, matching cloud.google.com/go/compute/metadata's defaults.
+func buildMetadataHTTPClient(httpOpts httpclient.Options) (*http.Client, error) {
+	timeouts := httpclient.DefaultTimeoutOptions
+	if httpOpts.Timeouts != nil {
+		timeouts = *httpOpts.Timeouts
+	}
+	if timeouts.DialTimeout == 0 || timeouts.DialTimeout > metadataDialTimeout {
+		timeouts.DialTimeout = metadataDialTimeout
+	}
+	if timeouts.Timeout == 0 || timeouts.Timeout > metadataRequestTimeout {
+		timeouts.Timeout = metadataRequestTimeout
+	}
+	return newCredentialHTTPClient(httpclient.Options{
+		Timeouts: &timeouts,
+		ConfigureTransport: func(_ httpclient.Options, transport *http.Transport) {
+			transport.Proxy = nil
+		},
+	})
 }
 
 // buildProxyConfig builds the scoped Grafana SDK HTTP client used for Google
@@ -311,14 +412,19 @@ func buildProxyConfig(ctx context.Context, settings backend.DataSourceInstanceSe
 			MaxVersion: tls.VersionTLS13,
 		}
 	}
-	httpClient, err := httpclient.New(authHTTPOpts)
+	httpClient, err := newCredentialHTTPClient(authHTTPOpts)
 	if err != nil {
 		return nil, fmt.Errorf("create auth http client: %w", err)
 	}
+	metadataHTTPClient, err := buildMetadataHTTPClient(httpOpts)
+	if err != nil {
+		return nil, fmt.Errorf("create metadata http client: %w", err)
+	}
 
 	return &cloudlogging.ProxyConfig{
-		GRPCDialOption: grpcDialOpt,
-		HTTPClient:     httpClient,
+		GRPCDialOption:     grpcDialOpt,
+		HTTPClient:         httpClient,
+		MetadataHTTPClient: metadataHTTPClient,
 	}, nil
 }
 
@@ -337,12 +443,26 @@ type CloudLoggingDatasource struct {
 func (d *CloudLoggingDatasource) Dispose() {
 	if d.client != nil {
 		if err := d.client.Close(); err != nil {
-			log.DefaultLogger.Error("failed closing client", "error", err)
+			cloudlogging.LogSanitizedError("failed closing client", err, defaultErrorMessage)
 		}
 	}
-	if d.proxyCfg != nil && d.proxyCfg.HTTPClient != nil {
-		d.proxyCfg.HTTPClient.CloseIdleConnections()
+	if d.proxyCfg != nil {
+		if d.proxyCfg.HTTPClient != nil {
+			d.proxyCfg.HTTPClient.CloseIdleConnections()
+		}
+		if d.proxyCfg.MetadataHTTPClient != nil {
+			d.proxyCfg.MetadataHTTPClient.CloseIdleConnections()
+		}
 	}
+}
+
+func (d *CloudLoggingDatasource) resolveGCEDefaultProject(ctx context.Context) (string, error) {
+	var authClient, metaClient *http.Client
+	if d.proxyCfg != nil {
+		authClient = d.proxyCfg.HTTPClient
+		metaClient = d.proxyCfg.MetadataHTTPClient
+	}
+	return gceDefaultProject(ctx, authClient, metaClient)
 }
 
 // jsonErrorBody returns a JSON-encoded body with a "message" field so that
@@ -391,12 +511,12 @@ func (d *CloudLoggingDatasource) CallResource(ctx context.Context, req *backend.
 	resource := strings.ToLower(req.Path)
 
 	if resource == "gcedefaultproject" {
-		proj, err := utils.GCEDefaultProject(ctx, "")
+		proj, err := d.resolveGCEDefaultProject(ctx)
 		if err != nil {
-			log.DefaultLogger.Error("problem getting GCE default project", "error", err)
+			sanitized := cloudlogging.LogSanitizedError("problem getting GCE default project", err, gceDefaultProjectErrorMessage)
 			return sender.Send(&backend.CallResourceResponse{
 				Status: http.StatusBadGateway,
-				Body:   jsonErrorBody(sanitizeErrorMessage(err)),
+				Body:   jsonErrorBody(sanitized),
 			})
 		}
 		body, err = json.Marshal(proj)
@@ -418,10 +538,10 @@ func (d *CloudLoggingDatasource) CallResource(ctx context.Context, req *backend.
 
 		projects, err := client.ListProjects(ctx, searchQuery)
 		if err != nil {
-			log.DefaultLogger.Error("problem listing projects", "error", err)
+			sanitized := cloudlogging.LogSanitizedError("problem listing projects", err, defaultErrorMessage)
 			return sender.Send(&backend.CallResourceResponse{
 				Status: http.StatusBadGateway,
-				Body:   jsonErrorBody(sanitizeErrorMessage(err)),
+				Body:   jsonErrorBody(sanitized),
 			})
 		}
 
@@ -450,10 +570,10 @@ func (d *CloudLoggingDatasource) CallResource(ctx context.Context, req *backend.
 
 		exists, err := client.ProjectExists(ctx, projectID)
 		if err != nil {
-			log.DefaultLogger.Error("problem checking project", "error", err)
+			sanitized := cloudlogging.LogSanitizedError("problem checking project", err, defaultErrorMessage)
 			return sender.Send(&backend.CallResourceResponse{
 				Status: http.StatusBadGateway,
-				Body:   jsonErrorBody(sanitizeErrorMessage(err)),
+				Body:   jsonErrorBody(sanitized),
 			})
 		}
 
@@ -483,10 +603,10 @@ func (d *CloudLoggingDatasource) CallResource(ctx context.Context, req *backend.
 
 		bucketNames, err := client.ListProjectBuckets(ctx, params.Get("ProjectId"))
 		if err != nil {
-			log.DefaultLogger.Error("problem listing log buckets", "error", err)
+			sanitized := cloudlogging.LogSanitizedError("problem listing log buckets", err, defaultErrorMessage)
 			return sender.Send(&backend.CallResourceResponse{
 				Status: http.StatusBadGateway,
-				Body:   jsonErrorBody(sanitizeErrorMessage(err)),
+				Body:   jsonErrorBody(sanitized),
 			})
 		}
 
@@ -522,10 +642,10 @@ func (d *CloudLoggingDatasource) CallResource(ctx context.Context, req *backend.
 
 		views, err := client.ListProjectBucketViews(ctx, params.Get("ProjectId"), params.Get("BucketId"))
 		if err != nil {
-			log.DefaultLogger.Error("problem listing log views", "error", err)
+			sanitized := cloudlogging.LogSanitizedError("problem listing log views", err, defaultErrorMessage)
 			return sender.Send(&backend.CallResourceResponse{
 				Status: http.StatusBadGateway,
-				Body:   jsonErrorBody(sanitizeErrorMessage(err)),
+				Body:   jsonErrorBody(sanitized),
 			})
 		}
 
@@ -628,7 +748,7 @@ func (d *CloudLoggingDatasource) query(ctx context.Context, pCtx backend.PluginC
 
 	logs, err := client.ListLogs(ctx, &clientRequest)
 	if err != nil {
-		response.Error = fmt.Errorf("query: %s", sanitizeErrorMessage(err))
+		response.Error = fmt.Errorf("query: %s", sanitizeQueryError(err))
 		return response
 	}
 
@@ -715,10 +835,7 @@ func (d *CloudLoggingDatasource) CheckHealth(ctx context.Context, req *backend.C
 	if d.oauthPassThrough {
 		oauthClient, err := d.CreateOauthClient(ctx, req.Headers)
 		if err != nil {
-			return &backend.CheckHealthResult{
-				Status:  backend.HealthStatusError,
-				Message: sanitizeErrorMessage(err),
-			}, nil
+			return healthError(cloudlogging.LogSanitizedError("failed to create OAuth client", err, healthAuthErrorMessage)), nil
 		}
 		client = oauthClient
 		defer client.Close()
@@ -729,33 +846,30 @@ func (d *CloudLoggingDatasource) CheckHealth(ctx context.Context, req *backend.C
 
 	var conf config
 	if err := json.Unmarshal(settings.JSONData, &conf); err != nil {
-		return &backend.CheckHealthResult{
-			Status:  backend.HealthStatusError,
-			Message: fmt.Sprintf("failed to parse configuration: %s", sanitizeErrorMessage(err)),
-		}, nil
+		log.DefaultLogger.Error("failed to parse configuration", "error", err)
+		return healthError("failed to parse configuration"), nil
 	}
 
 	if conf.DefaultProject == "" && conf.AuthType == gceAuthentication {
-		proj, err := utils.GCEDefaultProject(ctx, "")
+		proj, err := d.resolveGCEDefaultProject(ctx)
 		if err != nil {
-			return &backend.CheckHealthResult{
-				Status:  backend.HealthStatusError,
-				Message: fmt.Sprintf("failed to get GCE default project: %s", sanitizeErrorMessage(err)),
-			}, nil
+			cloudlogging.LogSanitizedError("failed to get GCE default project", err, gceDefaultProjectErrorMessage)
+			return healthError(gceDefaultProjectErrorMessage), nil
 		}
 		conf.DefaultProject = proj
 	}
 	if conf.DefaultProject == "" && conf.OAuthPassThru {
-		return &backend.CheckHealthResult{
-			Status:  backend.HealthStatusError,
-			Message: "Please define a default project for OAuth authentication",
-		}, nil
+		return healthError("Please define a default project for OAuth authentication"), nil
 	}
 	if err := client.TestConnection(ctx, conf.DefaultProject); err != nil {
-		return &backend.CheckHealthResult{
-			Status:  backend.HealthStatusError,
-			Message: fmt.Sprintf("failed to run test query: %s", sanitizeErrorMessage(err)),
-		}, nil
+		if errors.Is(err, cloudlogging.ErrNoEntries) {
+			return healthError("failed to run test query: " + cloudlogging.ErrNoEntries.Error()), nil
+		}
+		if errors.Is(err, cloudlogging.ErrTimeout) {
+			return healthError("failed to run test query: " + cloudlogging.ErrTimeout.Error()), nil
+		}
+		cloudlogging.LogSanitizedError("failed to run test query", err, healthTestErrorMessage)
+		return healthError(sanitizeHealthError(err)), nil
 	}
 
 	return &backend.CheckHealthResult{
@@ -764,32 +878,67 @@ func (d *CloudLoggingDatasource) CheckHealth(ctx context.Context, req *backend.C
 	}, nil
 }
 
-// htmlLikePattern matches error strings that contain HTML responses. It targets
-// specific HTML signatures to avoid false positives from Go error messages that
-// contain angle-bracket notation (e.g. <nil> from ASN.1/x509 parsing).
-var htmlLikePattern = regexp.MustCompile(`(?i)<html[\s>]|<!doctype\s+html|text/html`)
-
-// sanitizeErrorMessage cleans up raw error messages that may contain HTML
-// (e.g. from an incorrect universe domain returning a 502 HTML page). It
-// handles both the case where the full HTML page is embedded in the error and
-// the case where only the content-type is mentioned (gRPC transport errors).
-func sanitizeErrorMessage(err error) string {
-	msg := err.Error()
-	if !htmlLikePattern.MatchString(msg) {
-		return msg
+func healthError(message string) *backend.CheckHealthResult {
+	return &backend.CheckHealthResult{
+		Status:  backend.HealthStatusError,
+		Message: message,
 	}
-	return "The server returned an HTML error page instead of a valid API response. " +
-		"If you have configured a Universe Domain, please verify it is correct."
+}
+
+const (
+	htmlErrorMessage              = cloudlogging.HTMLErrorMessage
+	healthAuthErrorMessage        = cloudlogging.AuthErrorMessage
+	healthTestErrorMessage        = "failed to run test query; check the configured credentials and data source settings"
+	defaultErrorMessage           = "request failed; check the configured credentials and data source settings"
+	gceDefaultProjectErrorMessage = "failed to get GCE default project; check the configured credentials or set Default project in the data source settings"
+	clientInitErrorMessage        = "failed to initialize the configured credentials; check the data source settings"
+	httpSettingsErrorMessage      = "invalid data source HTTP or proxy settings"
+	privateKeyReadErrorMessage    = "failed to read the configured private key"
+)
+
+// sanitizeHealthError formats an error for CheckHealth without returning or
+// logging raw upstream error text (such as OAuth token endpoint response bodies,
+// HTML pages, internal transport details, or gRPC DebugInfo).
+func sanitizeHealthError(err error) string {
+	sanitized := cloudlogging.SanitizeError(err, healthTestErrorMessage)
+	if strings.HasPrefix(sanitized, "rpc error:") {
+		return "failed to run test query: " + sanitized
+	}
+	return sanitized
+}
+
+// sanitizeErrorMessage cleans up raw upstream error messages before they are
+// logged or returned in resource and query responses.
+func sanitizeErrorMessage(err error) string {
+	return cloudlogging.SanitizeError(err, defaultErrorMessage)
+}
+
+// sanitizeQueryError is sanitizeErrorMessage plus advice for log queries that
+// timed out.
+func sanitizeQueryError(err error) string {
+	msg := sanitizeErrorMessage(err)
+	if msg == cloudlogging.TimeoutErrorMessage {
+		msg += "; try a shorter time range or a more specific filter"
+	}
+	return msg
+}
+
+func wrapOAuthClientError(err error) error {
+	var ve *cloudlogging.ValidationError
+	if errors.As(err, &ve) {
+		return fmt.Errorf("create oauth client: %w", err)
+	}
+	return fmt.Errorf("create oauth client: %s", sanitizeErrorMessage(err))
 }
 
 func (d *CloudLoggingDatasource) CreateOauthClient(ctx context.Context, headers map[string]string) (*cloudlogging.Client, error) {
 	resolvedUD, err := cloudlogging.ResolveUniverseDomain(d.universeDomain)
 	if err != nil {
-		return nil, fmt.Errorf("create oauth client: %s", sanitizeErrorMessage(err))
+		return nil, wrapOAuthClientError(err)
 	}
 	client, err := cloudlogging.NewClientWithPassThrough(ctx, headers, resolvedUD, d.proxyCfg)
 	if err != nil {
-		return nil, fmt.Errorf("create oauth client: %s", sanitizeErrorMessage(err))
+		return nil, wrapOAuthClientError(err)
 	}
 
 	return client, nil

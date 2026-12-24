@@ -1,4 +1,11 @@
 # Changelog
+## 1.9.3 (2026-12-24)
+* **Security:**
+  * Harden the Grafana plugin SDK `backend/httpclient` clients used for Google authentication and GCE metadata requests by omitting `ContextualMiddleware` (so per-request middlewares such as HAR capture never record access tokens, refresh tokens, client secrets, or STS subject tokens), forwarding `CloseIdleConnections()` to the underlying `*http.Transport` on `Dispose()`, and routing GCE metadata and default-project lookups through a dedicated SDK metadata client (2s dial / 5s request timeout caps, bypassing both `HTTP_PROXY` and Secure SOCKS Proxy while preserving PDC on the auth client).
+  * Sanitize upstream and credential errors across both `Error`-level server logs and health check, resource, query, and client initialization responses (keeping genuine non-credential gRPC status codes and messages without outer wrapper text or `DebugInfo`, local validation errors, `no entries` and timeout messages, and at most an allowlisted OAuth2 error code or HTTP status code for credential failures), preventing raw OAuth2/IAM response bodies or HTML error pages from leaking. Local setup errors (credential files, proxy settings) are logged with their cause but without the configured path.
+* **Bug Fixes:**
+  * Preserve X.509 workload identity federation (`external_account` ADC with a `certificate` credential source such as `use_default_certificate_config`) by letting `cloud.google.com/go/auth` construct its own mTLS client with the workload certificate, and set the `compute-metadata` token marker with a cached metadata universe domain provider (1s timeout; failures retried) to avoid per-RPC universe-domain lookups on GCE.
+
 ## 1.9.2 (2026-12-23)
 * **Security:**
   * Remove `os.Getenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN")` from the backend plugin to comply with Grafana plugin validator rules, and validate datasource `universeDomain` directly against the built-in allowlist (`googleapis.com`, `s3nsapis.fr`), with `tokenUri` pinned to the matching `https://oauth2.<universeDomain>/token` endpoint.
